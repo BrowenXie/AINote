@@ -30,7 +30,9 @@ class ProcessingThread(QThread):
     status_signal = Signal(str)  # 狀態文字
     finished_signal = Signal(str, bool)  # (結果, 是否成功)
     screenshots_signal = Signal(list)  # 截圖路徑列表
-    transcript_signal = Signal(str)  # 逐字稿內容
+    transcript_signal = Signal(str)  # 逐字稿內容（增量更新）
+    transcript_chunk_signal = Signal(str)  # 逐字稿片段（用於流式顯示）
+    handout_chunk_signal = Signal(str)  # 講義片段（用於流式顯示）
     batch_progress_signal = Signal(int, int)  # (當前, 總數)
     batch_finished_signal = Signal(str, str, bool)  # (來源, 結果, 是否成功)
     llm_status_signal = Signal(str)  # LLM 生成狀態
@@ -47,6 +49,7 @@ class ProcessingThread(QThread):
         llm_model: str,
         enable_screenshots: bool = False,
         screenshot_interval: int = 60,
+        screenshot_save_dir: Optional[str] = None,
         whisper_model_size: str = "base",
         custom_prompt: Optional[str] = None
     ):
@@ -61,6 +64,7 @@ class ProcessingThread(QThread):
         self.llm_model = llm_model
         self.enable_screenshots = enable_screenshots
         self.screenshot_interval = screenshot_interval
+        self.screenshot_save_dir = screenshot_save_dir
         self.whisper_model_size = whisper_model_size
         self.custom_prompt = custom_prompt
     
@@ -130,14 +134,47 @@ class ProcessingThread(QThread):
                     if video_info:
                         video_duration = video_info.get('duration', 0)
             
-            # 提取截圖（如果需要）- 改為時間間隔定時截圖
+            # 提取截圖（如果需要）- 改為時間間隔定時截圖（獨立運作）
             if self.enable_screenshots and video_path and video_duration > 0:
                 self.log_signal.emit(f"正在按 {self.screenshot_interval} 秒間隔提取截圖...")
+                self.status_signal.emit(f"正在提取截圖（間隔 {self.screenshot_interval} 秒）...")
+                
+                # 確定儲存目錄和檔名前綴
+                save_dir = self.screenshot_save_dir if self.screenshot_save_dir else None
+                filename_prefix = None
+                
+                # 批次處理時，為每個檔案創建子資料夾或使用檔名前綴
+                is_batch = len(self.input_sources) > 1
+                if save_dir:
+                    from utils import sanitize_filename
+                    if is_batch:
+                        # 批次處理：為每個檔案創建子資料夾
+                        if self.is_youtube:
+                            file_id = sanitize_filename(input_source[-11:])
+                        else:
+                            file_id = sanitize_filename(Path(input_source).stem)
+                        save_dir = os.path.join(save_dir, file_id)
+                        os.makedirs(save_dir, exist_ok=True)
+                        filename_prefix = file_id  # 使用檔案名作為前綴
+                    else:
+                        # 非批次處理：使用檔名前綴
+                        if self.is_youtube:
+                            filename_prefix = sanitize_filename(input_source[-11:])
+                        else:
+                            filename_prefix = Path(input_source).stem
+                
                 screenshot_paths = self.video_handler.extract_frames_at_interval(
-                    video_path, self.screenshot_interval, video_duration
+                    video_path, 
+                    self.screenshot_interval, 
+                    video_duration,
+                    save_dir=save_dir,
+                    filename_prefix=filename_prefix
                 )
                 current_screenshots = screenshot_paths.copy()  # 保存當前截圖
                 self.log_signal.emit(f"已提取 {len(screenshot_paths)} 張截圖")
+                if save_dir:
+                    self.log_signal.emit(f"截圖已儲存至: {save_dir}")
+                self.status_signal.emit(f"已提取 {len(screenshot_paths)} 張截圖")
             
             # 步驟 2: 語音轉文字（如果需要）
             if transcript_text is None:
@@ -159,11 +196,20 @@ class ProcessingThread(QThread):
                     self.status_signal.emit(f"正在進行語音辨識 ({self.stt_method})...")
                     
                     if self.stt_method == "本地模型辨識 (Local Whisper)":
-                        transcript_text, error = self.stt_handler.transcribe_local_whisper(
-                            audio_path, model_size=self.whisper_model_size
+                        # 使用流式轉錄
+                        def transcript_callback(chunk, full_text):
+                            self.transcript_chunk_signal.emit(full_text)
+                        
+                        transcript_text, error = self.stt_handler.transcribe_local_whisper_streaming(
+                            audio_path, 
+                            model_size=self.whisper_model_size,
+                            callback=transcript_callback
                         )
                     elif self.stt_method == "雲端 API 轉錄 (OpenAI)":
                         transcript_text, error = self.stt_handler.transcribe_openai_api(audio_path)
+                        # OpenAI API 不支援流式，直接發送完整結果
+                        if transcript_text:
+                            self.transcript_signal.emit(transcript_text)
                     else:
                         error = f"不支援的 STT 方法: {self.stt_method}"
                         transcript_text = None
@@ -173,7 +219,7 @@ class ProcessingThread(QThread):
                     
                     self.log_signal.emit(f"語音辨識完成，共 {len(transcript_text)} 字元")
                     self.status_signal.emit("語音辨識完成")
-                    # 發送逐字稿信號
+                    # 發送完整逐字稿信號
                     self.transcript_signal.emit(transcript_text)
             
             # 步驟 3: 生成講義
@@ -503,6 +549,18 @@ class MainWindow(QMainWindow):
         screenshot_interval_widget = QWidget()
         screenshot_interval_widget.setLayout(screenshot_interval_layout)
         advanced_layout.addRow("", screenshot_interval_widget)
+        
+        # 截圖儲存目錄（可選，留空則使用臨時目錄）
+        self.screenshot_save_dir_input = QLineEdit()
+        self.screenshot_save_dir_input.setPlaceholderText("留空則使用臨時目錄（非批次處理時可選擇儲存）...")
+        screenshot_save_layout = QHBoxLayout()
+        screenshot_save_layout.addWidget(self.screenshot_save_dir_input)
+        self.browse_screenshot_dir_button = QPushButton("瀏覽...")
+        self.browse_screenshot_dir_button.clicked.connect(self.browse_screenshot_directory)
+        screenshot_save_layout.addWidget(self.browse_screenshot_dir_button)
+        screenshot_save_widget = QWidget()
+        screenshot_save_widget.setLayout(screenshot_save_layout)
+        advanced_layout.addRow("截圖儲存目錄：", screenshot_save_widget)
         
         # 批次處理自動儲存
         self.auto_save_batch_checkbox = QCheckBox("批次處理時自動儲存")
@@ -946,7 +1004,7 @@ class MainWindow(QMainWindow):
         self.save_doc_button.setEnabled(False)
         self.save_pdf_button.setEnabled(False)
         self.save_html_button.setEnabled(False)
-        self.progress_bar.setValue(0)
+        self.status_label.setText("就緒")
         self.log_text.clear()
         self.output_text.clear()
         
@@ -1090,6 +1148,61 @@ class MainWindow(QMainWindow):
                         self.screenshot_list.addItem(item)
         except Exception as e:
             self.log_message(f"顯示截圖時發生錯誤: {str(e)}")
+    
+    def display_transcript(self, transcript: str):
+        """顯示逐字稿（完整）"""
+        self.transcript_text.setPlainText(transcript)
+        self.save_transcript_button.setEnabled(True)
+    
+    def append_transcript_chunk(self, full_text: str):
+        """追加逐字稿片段（流式顯示）"""
+        self.transcript_text.setPlainText(full_text)
+        self.save_transcript_button.setEnabled(True)
+        # 自動滾動到底部
+        cursor = self.transcript_text.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.transcript_text.setTextCursor(cursor)
+    
+    def append_handout_chunk(self, chunk: str):
+        """追加講義片段（流式顯示）"""
+        current_text = self.output_text.toPlainText()
+        self.output_text.setPlainText(current_text + chunk)
+        # 自動滾動到底部
+        cursor = self.output_text.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.output_text.setTextCursor(cursor)
+    
+    def browse_screenshot_directory(self):
+        """瀏覽截圖儲存目錄"""
+        directory = QFileDialog.getExistingDirectory(
+            self,
+            "選擇截圖儲存目錄",
+            ""
+        )
+        if directory:
+            self.screenshot_save_dir_input.setText(directory)
+    
+    def save_transcript(self):
+        """儲存逐字稿"""
+        content = self.transcript_text.toPlainText()
+        if not content:
+            QMessageBox.warning(self, "警告", "沒有逐字稿可儲存")
+            return
+        
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "儲存逐字稿",
+            "",
+            "文字檔案 (*.txt);;所有檔案 (*.*)"
+        )
+        
+        if file_path:
+            try:
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    f.write(content)
+                QMessageBox.information(self, "成功", "逐字稿已儲存")
+            except Exception as e:
+                QMessageBox.critical(self, "錯誤", f"儲存失敗: {str(e)}")
     
     def auto_save_batch_results(self, result: str):
         """批次處理自動儲存結果"""

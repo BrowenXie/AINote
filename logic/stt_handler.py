@@ -57,13 +57,57 @@ class STTHandler:
                 beam_size=5
             )
             
-            # 組合所有片段
+            # 組合所有片段（支援流式輸出）
             text_parts = []
             for segment in segments:
                 text_parts.append(segment.text)
             
             full_text = " ".join(text_parts)
             return full_text, None
+        
+    def transcribe_local_whisper_streaming(
+        self,
+        audio_path: str,
+        model_size: str = "base",
+        device: str = "cpu",
+        language: Optional[str] = None,
+        callback=None
+    ):
+        """
+        使用本地 Whisper 模型進行流式轉錄（支援回調）
+        
+        Args:
+            audio_path: 音訊檔案路徑
+            model_size: 模型大小
+            device: 設備
+            language: 語言代碼
+            callback: 回調函數，接收 (text_chunk, full_text)
+        """
+        try:
+            if self.local_model is None:
+                self.local_model = WhisperModel(
+                    model_size,
+                    device=device,
+                    compute_type="int8" if device == "cpu" else "float16"
+                )
+            
+            segments, info = self.local_model.transcribe(
+                audio_path,
+                language=language,
+                beam_size=5
+            )
+            
+            text_parts = []
+            for segment in segments:
+                text_parts.append(segment.text)
+                full_text = " ".join(text_parts)
+                if callback:
+                    callback(segment.text, full_text)
+            
+            return " ".join(text_parts), None
+        except Exception as e:
+            error_msg = f"本地 Whisper 轉錄失敗: {str(e)}"
+            return None, error_msg
             
         except Exception as e:
             error_msg = f"本地 Whisper 轉錄失敗: {str(e)}"

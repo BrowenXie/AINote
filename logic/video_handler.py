@@ -190,6 +190,16 @@ class VideoHandler:
                     }
             else:
                 # 本地檔案資訊
+                # 檢查檔案是否存在
+                if not os.path.exists(url_or_path):
+                    print(f"檔案不存在: {url_or_path}")
+                    return None
+                
+                # 檢查是否為有效影片檔案
+                if not os.path.isfile(url_or_path):
+                    print(f"不是有效檔案: {url_or_path}")
+                    return None
+                
                 probe = ffmpeg.probe(url_or_path)
                 video_stream = next((s for s in probe['streams'] if s['codec_type'] == 'video'), None)
                 audio_stream = next((s for s in probe['streams'] if s['codec_type'] == 'audio'), None)
@@ -201,6 +211,9 @@ class VideoHandler:
                     'duration': duration,
                     'uploader': '本地檔案',
                 }
+        except FileNotFoundError as e:
+            print(f"獲取影片資訊失敗: 檔案不存在 - {str(e)}")
+            return None
         except Exception as e:
             print(f"獲取影片資訊失敗: {str(e)}")
             return None
@@ -341,7 +354,14 @@ class VideoHandler:
         
         return selected
     
-    def extract_frames_at_interval(self, video_path: str, interval: float, video_duration: float) -> List[str]:
+    def extract_frames_at_interval(
+        self, 
+        video_path: str, 
+        interval: float, 
+        video_duration: float,
+        save_dir: Optional[str] = None,
+        filename_prefix: Optional[str] = None
+    ) -> List[str]:
         """
         按時間間隔定時截圖
         
@@ -349,6 +369,8 @@ class VideoHandler:
             video_path: 影片檔案路徑
             interval: 截圖間隔（秒）
             video_duration: 影片總長度（秒）
+            save_dir: 儲存目錄（如果為None則使用temp_dir）
+            filename_prefix: 檔名前綴（例如：video_P1, video_P2）
             
         Returns:
             截圖檔案路徑列表
@@ -359,7 +381,27 @@ class VideoHandler:
             timestamps.append(current_time)
             current_time += interval
         
-        return self.extract_frames_at_timestamps(video_path, timestamps)
+        # 如果指定了儲存目錄，使用自訂檔名
+        if save_dir:
+            os.makedirs(save_dir, exist_ok=True)
+            screenshot_paths = []
+            for idx, timestamp in enumerate(timestamps, 1):
+                if filename_prefix:
+                    output_path = os.path.join(
+                        save_dir,
+                        f"{filename_prefix}_P{idx}.jpg"
+                    )
+                else:
+                    output_path = os.path.join(
+                        save_dir,
+                        f"screenshot_{Path(video_path).stem}_{int(timestamp)}.jpg"
+                    )
+                screenshot_path = self.extract_frame_at_time(video_path, timestamp, output_path)
+                if screenshot_path:
+                    screenshot_paths.append(screenshot_path)
+            return screenshot_paths
+        else:
+            return self.extract_frames_at_timestamps(video_path, timestamps)
     
     def detect_key_chapters_uniform(self, video_duration: float, num_chapters: int = 5) -> List[float]:
         """
