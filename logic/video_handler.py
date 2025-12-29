@@ -267,6 +267,11 @@ class VideoHandler:
             截圖檔案路徑，如果失敗則返回 None
         """
         try:
+            # 檢查檔案是否存在
+            if not os.path.exists(video_path):
+                print(f"提取畫面失敗: 檔案不存在 - {video_path}")
+                return None
+            
             if output_path is None:
                 output_path = os.path.join(
                     self.temp_dir,
@@ -280,6 +285,9 @@ class VideoHandler:
             
             if os.path.exists(output_path):
                 return output_path
+            return None
+        except FileNotFoundError as e:
+            print(f"提取畫面失敗: 檔案不存在 - {str(e)}")
             return None
         except Exception as e:
             print(f"提取畫面失敗: {str(e)}")

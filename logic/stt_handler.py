@@ -64,7 +64,11 @@ class STTHandler:
             
             full_text = " ".join(text_parts)
             return full_text, None
-        
+            
+        except Exception as e:
+            error_msg = f"本地 Whisper 轉錄失敗: {str(e)}"
+            return None, error_msg
+    
     def transcribe_local_whisper_streaming(
         self,
         audio_path: str,
@@ -105,10 +109,6 @@ class STTHandler:
                     callback(segment.text, full_text)
             
             return " ".join(text_parts), None
-        except Exception as e:
-            error_msg = f"本地 Whisper 轉錄失敗: {str(e)}"
-            return None, error_msg
-            
         except Exception as e:
             error_msg = f"本地 Whisper 轉錄失敗: {str(e)}"
             return None, error_msg

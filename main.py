@@ -4,6 +4,7 @@ Video2Handout (影音轉講義助手) - 主程式
 """
 import sys
 import os
+import json
 from pathlib import Path
 from typing import Optional, Tuple
 from PySide6.QtWidgets import (
@@ -12,7 +13,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QProgressBar, QGroupBox, QFormLayout,
     QCheckBox, QListWidget, QListWidgetItem, QStackedWidget, QSpinBox
 )
-from PySide6.QtCore import Qt, Signal, QThread
+from PySide6.QtCore import Qt, Signal, QThread, QSettings
 from PySide6.QtGui import QFont
 
 from logic.video_handler import VideoHandler
@@ -34,7 +35,7 @@ class ProcessingThread(QThread):
     transcript_chunk_signal = Signal(str)  # 逐字稿片段（用於流式顯示）
     handout_chunk_signal = Signal(str)  # 講義片段（用於流式顯示）
     batch_progress_signal = Signal(int, int)  # (當前, 總數)
-    batch_finished_signal = Signal(str, str, bool)  # (來源, 結果, 是否成功)
+    batch_finished_signal = Signal(str, str, str, bool)  # (來源, 講義結果, 逐字稿, 是否成功)
     llm_status_signal = Signal(str)  # LLM 生成狀態
     
     def __init__(
@@ -51,6 +52,8 @@ class ProcessingThread(QThread):
         screenshot_interval: int = 60,
         screenshot_save_dir: Optional[str] = None,
         whisper_model_size: str = "base",
+        whisper_device: str = "cpu",
+        whisper_language: Optional[str] = None,
         custom_prompt: Optional[str] = None
     ):
         super().__init__()
@@ -66,14 +69,16 @@ class ProcessingThread(QThread):
         self.screenshot_interval = screenshot_interval
         self.screenshot_save_dir = screenshot_save_dir
         self.whisper_model_size = whisper_model_size
+        self.whisper_device = whisper_device
+        self.whisper_language = whisper_language
         self.custom_prompt = custom_prompt
     
-    def process_single_item(self, input_source: str) -> Tuple[Optional[Tuple[str, list]], bool]:
+    def process_single_item(self, input_source: str) -> Tuple[Optional[Tuple[str, list, str]], bool, Optional[str]]:
         """
         處理單個輸入項目
         
         Returns:
-            ((結果文字, 截圖路徑列表), 是否成功) 或 (None, False)
+            ((結果文字, 截圖路徑列表, 逐字稿), 是否成功, 錯誤訊息) 或 (None, False, 錯誤訊息)
         """
         try:
             # 步驟 1: 處理輸入
@@ -121,21 +126,46 @@ class ProcessingThread(QThread):
                             video_duration = video_info.get('duration', 0)
             else:
                 # 本地檔案處理
+                # 先檢查檔案是否存在
+                if not os.path.exists(input_source):
+                    error_msg = f"檔案不存在: {input_source}"
+                    self.log_signal.emit(f"錯誤: {error_msg}")
+                    return None, False, error_msg
+                
+                if not os.path.isfile(input_source):
+                    error_msg = f"不是有效檔案: {input_source}"
+                    self.log_signal.emit(f"錯誤: {error_msg}")
+                    return None, False, error_msg
+                
                 video_path = input_source  # 本地檔案本身就是影片
                 self.log_signal.emit("正在提取音訊...")
                 self.status_signal.emit("正在提取音訊...")
                 audio_path = self.video_handler.extract_audio_from_video(input_source)
                 if not audio_path:
-                    return None, False
+                    error_msg = "音訊提取失敗，請檢查檔案格式或 FFmpeg 是否正確安裝"
+                    self.log_signal.emit(f"錯誤: {error_msg}")
+                    return None, False, error_msg
                 
-                # 獲取影片資訊
+                # 獲取影片資訊（用於截圖）
                 if self.enable_screenshots:
-                    video_info = self.video_handler.get_video_info(input_source, is_youtube=False)
-                    if video_info:
-                        video_duration = video_info.get('duration', 0)
+                    # 確保使用正確的檔案路徑
+                    if video_path and os.path.exists(video_path):
+                        video_info = self.video_handler.get_video_info(video_path, is_youtube=False)
+                        if video_info:
+                            video_duration = video_info.get('duration', 0)
+                        else:
+                            # 如果獲取失敗，嘗試使用原始路徑
+                            self.log_signal.emit("警告: 無法獲取影片資訊，將跳過截圖功能")
+                            self.enable_screenshots = False
+                            video_duration = 0
+                    else:
+                        # 檔案路徑無效
+                        self.log_signal.emit(f"警告: 影片檔案不存在 ({video_path})，將跳過截圖功能")
+                        self.enable_screenshots = False
+                        video_duration = 0
             
             # 提取截圖（如果需要）- 改為時間間隔定時截圖（獨立運作）
-            if self.enable_screenshots and video_path and video_duration > 0:
+            if self.enable_screenshots and video_path and os.path.exists(video_path) and video_duration > 0:
                 self.log_signal.emit(f"正在按 {self.screenshot_interval} 秒間隔提取截圖...")
                 self.status_signal.emit(f"正在提取截圖（間隔 {self.screenshot_interval} 秒）...")
                 
@@ -180,18 +210,30 @@ class ProcessingThread(QThread):
             if transcript_text is None:
                 if self.llm_provider == "Gemini" and self.stt_method == "Gemini 原生多模態":
                     # 跳過 STT，直接使用 Gemini 處理音訊
+                    if not audio_path:
+                        error_msg = "無法使用 Gemini 原生多模態：音訊檔案不存在"
+                        self.log_signal.emit(f"錯誤: {error_msg}")
+                        return None, False, error_msg
+                    
                     self.log_signal.emit("使用 Gemini 原生多模態處理音訊...")
                     
                     result, error = self.llm_handler.generate_with_gemini_audio(
-                        audio_path, self.llm_model
+                        audio_path, self.llm_model, self.custom_prompt
                     )
                     
                     if error:
-                        return None, False
+                        error_msg = f"LLM 生成失敗: {error}"
+                        self.log_signal.emit(f"錯誤: {error_msg}")
+                        return None, False, error_msg
                     
-                    return (result, []), True  # 返回結果和空截圖列表
+                    return (result, [], ""), True, None  # 返回結果、空截圖列表和空逐字稿（Gemini原生多模態沒有逐字稿）
                 else:
                     # 需要進行 STT
+                    if not audio_path:
+                        error_msg = "無法進行語音辨識：音訊檔案不存在"
+                        self.log_signal.emit(f"錯誤: {error_msg}")
+                        return None, False, error_msg
+                    
                     self.log_signal.emit(f"正在進行語音辨識 ({self.stt_method})...")
                     self.status_signal.emit(f"正在進行語音辨識 ({self.stt_method})...")
                     
@@ -203,6 +245,8 @@ class ProcessingThread(QThread):
                         transcript_text, error = self.stt_handler.transcribe_local_whisper_streaming(
                             audio_path, 
                             model_size=self.whisper_model_size,
+                            device=self.whisper_device,
+                            language=self.whisper_language,
                             callback=transcript_callback
                         )
                     elif self.stt_method == "雲端 API 轉錄 (OpenAI)":
@@ -215,7 +259,9 @@ class ProcessingThread(QThread):
                         transcript_text = None
                     
                     if error or not transcript_text:
-                        return None, False
+                        error_msg = f"語音辨識失敗: {error if error else '未獲得轉錄結果'}"
+                        self.log_signal.emit(f"錯誤: {error_msg}")
+                        return None, False, error_msg
                     
                     self.log_signal.emit(f"語音辨識完成，共 {len(transcript_text)} 字元")
                     self.status_signal.emit("語音辨識完成")
@@ -255,16 +301,23 @@ class ProcessingThread(QThread):
                 result = None
             
             if error or not result:
-                return None, False
+                error_msg = f"LLM 生成失敗: {error if error else '未獲得生成結果'}"
+                self.log_signal.emit(f"錯誤: {error_msg}")
+                return None, False, error_msg
             
             # 發送截圖信號
             if current_screenshots:
                 self.screenshots_signal.emit(current_screenshots)
             
-            return (result, current_screenshots), True
+            # 返回結果、截圖和逐字稿
+            return (result, current_screenshots, transcript_text or ""), True, None
             
         except Exception as e:
-            return None, False
+            error_msg = f"處理過程中發生異常: {str(e)}"
+            import traceback
+            self.log_signal.emit(f"錯誤: {error_msg}")
+            self.log_signal.emit(f"詳細錯誤: {traceback.format_exc()}")
+            return None, False, error_msg
     
     def run(self):
         """執行處理流程（支援批次處理）"""
@@ -278,25 +331,44 @@ class ProcessingThread(QThread):
                 self.log_signal.emit(f"\n處理項目 {idx}/{total_items}: {input_source}")
                 self.batch_progress_signal.emit(idx, total_items)
                 
-                result_data, success = self.process_single_item(input_source)
+                result_data, success, error_msg = self.process_single_item(input_source)
                 
                 if success and result_data:
                     if isinstance(result_data, tuple):
-                        result, screenshots = result_data
+                        if len(result_data) >= 3:
+                            result, screenshots, transcript = result_data
+                        elif len(result_data) == 2:
+                            result, screenshots = result_data
+                            transcript = ""
+                        else:
+                            result = result_data[0] if result_data else ""
+                            screenshots = []
+                            transcript = ""
                     else:
                         result = result_data
                         screenshots = []
-                    all_results.append((input_source, result, screenshots))
-                    self.batch_finished_signal.emit(input_source, result, True)
+                        transcript = ""
+                    all_results.append((input_source, result, screenshots, transcript))
+                    self.batch_finished_signal.emit(input_source, result, transcript, True)
                 else:
-                    error_msg = f"處理失敗: {input_source}"
-                    self.batch_finished_signal.emit(input_source, error_msg, False)
+                    error_display = error_msg if error_msg else f"處理失敗: {input_source}"
+                    self.log_signal.emit(f"✗ 失敗: {input_source} - {error_display}")
+                    self.batch_finished_signal.emit(input_source, error_display, "", False)
             
             # 合併所有結果
             if all_results:
                 final_result = "# 批次處理結果\n\n"
                 all_screenshots = []
-                for idx, (source, result, screenshots) in enumerate(all_results, 1):
+                for idx, item in enumerate(all_results, 1):
+                    if len(item) >= 4:
+                        source, result, screenshots, transcript = item
+                    elif len(item) == 3:
+                        source, result, screenshots = item
+                        transcript = ""
+                    else:
+                        source, result = item[:2]
+                        screenshots = []
+                        transcript = ""
                     final_result += f"# 項目 {idx}: {source}\n\n{result}\n\n---\n\n"
                     all_screenshots.extend(screenshots)
                 self.finished_signal.emit(final_result, True)
@@ -322,12 +394,17 @@ class MainWindow(QMainWindow):
         self.stt_handler = None
         self.llm_handler = None
         self.processing_thread = None
+        self.current_source_path = None  # 追蹤當前處理的檔案路徑
+        
+        # 設定儲存
+        self.settings = QSettings("Video2Handout", "Settings")
         
         self.init_ui()
+        self.load_settings()  # 載入儲存的設定
         self.check_dependencies()
         
         # 初始化時設置正確的顯示
-        self.on_llm_provider_changed("Gemini")
+        self.on_llm_provider_changed(self.llm_provider_combo.currentText())
         self.on_stt_method_changed(self.stt_method_combo.currentText())
     
     def init_ui(self):
@@ -497,6 +574,25 @@ class MainWindow(QMainWindow):
         whisper_model_layout.addWidget(QLabel("Whisper 模型大小："))
         whisper_model_layout.addWidget(self.whisper_model_combo)
         
+        # GPU 加速選項
+        self.whisper_device_combo = QComboBox()
+        self.whisper_device_combo.addItems(["自動偵測", "CPU", "CUDA"])
+        self.whisper_device_combo.setCurrentText("自動偵測")
+        whisper_model_layout.addWidget(QLabel("運算設備："))
+        whisper_model_layout.addWidget(self.whisper_device_combo)
+        
+        # 語言選擇
+        self.whisper_language_combo = QComboBox()
+        self.whisper_language_combo.addItems([
+            "自動偵測",
+            "繁體中文 (zh)",
+            "英文 (en)",
+            "繁體中文 + 英文 (zh,en)"
+        ])
+        self.whisper_language_combo.setCurrentText("繁體中文 + 英文 (zh,en)")
+        whisper_model_layout.addWidget(QLabel("辨識語言："))
+        whisper_model_layout.addWidget(self.whisper_language_combo)
+        
         # 顯示模型位置
         try:
             from faster_whisper import WhisperModel
@@ -585,7 +681,43 @@ class MainWindow(QMainWindow):
         advanced_layout.addRow("儲存目錄：", auto_save_widget)
         
         # 提示詞修改
-        default_prompt = "你是一位專業的教學助理。請閱讀以下內容，並將其整理成一份完整的學習講義，使用繁體中文（繁體中文）撰寫。請使用 Markdown 格式，包括標題、摘要、重點（項目符號）和結論。"
+        default_prompt = """# Role (角色設定)
+你是一位知識萃取專家與資深的課程助教。你擅長將雜亂的口語內容、逐字稿或長篇文章，轉化為結構嚴謹、邏輯清晰且具備高度實操價值的「專業學習講義」。
+
+# Task (任務)
+請閱讀我提供的內容，整理出一份完整的【深度學習講義】。
+
+# Content Requirements (內容要求 - 關鍵)
+為了避免內容過於空泛，請嚴格遵守以下原則：
+1.  **拒絕流水帳摘要**：不要只概括「講了什麼」，重點要放在「核心觀點」與「背後的邏輯」。
+2.  **保留「怎麼做」(How-To)**：如果文中有提到具體的步驟、方法論、流程或技巧，必須詳細列出，不能省略。
+3.  **提取案例與故事 (Case Studies)**：文若有提及具體的例子、故事或數據來佐證觀點，請務必簡要記錄，這對理解概念至關重要。
+4.  **對比與警示 (Nuance)**：特別留意文中提到的「常見錯誤」、「誤區」、「注意事項」或「正確vs錯誤」的對比，並將其標示出來。
+
+# Output Format (輸出格式)
+請使用繁體中文 (Traditional Chinese) 並採用 Markdown 格式：
+
+## [課程/文章標題]
+
+### 1. 核心觀念 (Core Concepts)
+* 提煉出最核心的底層邏輯或理論。
+
+### 2. 關鍵實操與方法 (Methodology & Actions)
+* 具體的執行步驟。
+* **重點技巧**（請使用粗體）。
+
+### 3. 案例分析與佐證 (Examples)
+* 講師提到的具體案例或故事，以及該案例想要傳達的重點。
+
+### 4. 常見誤區與注意事項 (Warnings & Pitfalls)
+* 紅線、錯誤示範或需要特別小心的細節。
+
+### 5. 總結與行動建議 (Takeaways)
+* 學員看完後馬上可以做的一件事。
+
+---
+**請開始處理以下內容：**
+[在此貼上您的文本]"""
         advanced_layout.addRow(QLabel("自訂提示詞："))
         self.custom_prompt_text = QTextEdit()
         self.custom_prompt_text.setPlainText(default_prompt)  # 顯示預設提示詞
@@ -698,6 +830,11 @@ class MainWindow(QMainWindow):
         self.save_transcript_button.clicked.connect(self.save_transcript)
         self.save_transcript_button.setEnabled(False)
         transcript_buttons_layout.addWidget(self.save_transcript_button)
+        
+        self.copy_transcript_button = QPushButton("一鍵複製")
+        self.copy_transcript_button.clicked.connect(self.copy_transcript)
+        self.copy_transcript_button.setEnabled(False)
+        transcript_buttons_layout.addWidget(self.copy_transcript_button)
         transcript_buttons_layout.addStretch()
         transcript_layout.addLayout(transcript_buttons_layout)
         self.transcript_text = QTextEdit()
@@ -730,6 +867,7 @@ class MainWindow(QMainWindow):
         
         if provider == "Gemini":
             self.llm_model_combo.addItems([
+                "gemini-3-pro-preview",
                 "gemini-2.0-flash-exp",
                 "gemini-1.5-pro",
                 "gemini-1.5-flash",
@@ -1033,6 +1171,12 @@ class MainWindow(QMainWindow):
             self.process_button.setEnabled(True)
             return
         
+        # 記錄當前處理的來源（用於預設檔名）
+        if len(input_sources) == 1:
+            self.current_source_path = input_sources[0]
+        else:
+            self.current_source_path = None  # 批次處理時不設定單一來源
+        
         # 初始化處理器
         stt_method = self.stt_method_combo.currentText()
         openai_key = self.openai_key_input.text().strip() if stt_method == "雲端 API 轉錄 (OpenAI)" else None
@@ -1053,14 +1197,43 @@ class MainWindow(QMainWindow):
         # 獲取截圖設定
         enable_screenshots = self.enable_screenshots_checkbox.isChecked()
         screenshot_interval = self.screenshot_interval_spin.value()
+        screenshot_save_dir = self.screenshot_save_dir_input.text().strip() or None
         
-        # 獲取 Whisper 模型大小
+        # 獲取 Whisper 設定
         whisper_model_size = self.whisper_model_combo.currentText() if stt_method == "本地模型辨識 (Local Whisper)" else "base"
+        
+        # 獲取 GPU 設備設定
+        device_text = self.whisper_device_combo.currentText()
+        if device_text == "自動偵測":
+            # 自動偵測 CUDA 是否可用
+            try:
+                import torch
+                whisper_device = "cuda" if torch.cuda.is_available() else "cpu"
+            except:
+                whisper_device = "cpu"
+        elif device_text == "CUDA":
+            whisper_device = "cuda"
+        else:
+            whisper_device = "cpu"
+        
+        # 獲取語言設定
+        language_text = self.whisper_language_combo.currentText()
+        whisper_language = None
+        if language_text == "繁體中文 (zh)":
+            whisper_language = "zh"
+        elif language_text == "英文 (en)":
+            whisper_language = "en"
+        elif language_text == "繁體中文 + 英文 (zh,en)":
+            # Whisper 不直接支援多語言，但可以設為 None 讓它自動偵測（通常能處理中英混合）
+            whisper_language = None  # 自動偵測，通常能處理中英混合
         
         # 獲取自訂提示詞
         custom_prompt = self.custom_prompt_text.toPlainText().strip()
         if not custom_prompt:
             custom_prompt = None
+        
+        # 儲存設定
+        self.save_settings()
         
         # 創建並啟動處理執行緒
         self.processing_thread = ProcessingThread(
@@ -1074,7 +1247,10 @@ class MainWindow(QMainWindow):
             self.llm_model_combo.currentText(),
             enable_screenshots,
             screenshot_interval,
+            screenshot_save_dir,
             whisper_model_size,
+            whisper_device,
+            whisper_language,
             custom_prompt
         )
         
@@ -1098,10 +1274,13 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"批次處理進度: {current}/{total}")
         self.log_message(f"批次處理進度: {current}/{total}")
     
-    def on_batch_item_finished(self, source: str, result: str, success: bool):
+    def on_batch_item_finished(self, source: str, result: str, transcript: str, success: bool):
         """批次處理單個項目完成回調"""
         if success:
             self.log_message(f"✓ 完成: {source}")
+            # 如果啟用自動儲存，為每個項目單獨儲存（講義和逐字稿）
+            if self.auto_save_batch_checkbox.isChecked():
+                self.auto_save_single_item(source, result, transcript)
         else:
             self.log_message(f"✗ 失敗: {source} - {result}")
     
@@ -1118,9 +1297,11 @@ class MainWindow(QMainWindow):
             
             self.log_message("處理完成！")
             
-            # 批次處理自動儲存
+            # 批次處理自動儲存（只儲存最終合併結果，單個項目已在 on_batch_item_finished 中儲存）
             if self.auto_save_batch_checkbox.isChecked() and len(self.processing_thread.input_sources) > 1:
-                self.auto_save_batch_results(result)
+                # 批次處理時，每個項目已經單獨儲存，這裡可以選擇是否儲存合併結果
+                pass  # 如果需要合併結果，可以取消註解下面這行
+                # self.auto_save_batch_results(result)
         else:
             QMessageBox.critical(self, "處理失敗", result)
             self.log_message(f"錯誤: {result}")
@@ -1153,15 +1334,29 @@ class MainWindow(QMainWindow):
         """顯示逐字稿（完整）"""
         self.transcript_text.setPlainText(transcript)
         self.save_transcript_button.setEnabled(True)
+        self.copy_transcript_button.setEnabled(True)
     
     def append_transcript_chunk(self, full_text: str):
         """追加逐字稿片段（流式顯示）"""
         self.transcript_text.setPlainText(full_text)
         self.save_transcript_button.setEnabled(True)
+        self.copy_transcript_button.setEnabled(True)
         # 自動滾動到底部
         cursor = self.transcript_text.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         self.transcript_text.setTextCursor(cursor)
+    
+    def copy_transcript(self):
+        """複製逐字稿到剪貼簿"""
+        content = self.transcript_text.toPlainText()
+        if not content:
+            QMessageBox.warning(self, "警告", "沒有逐字稿可複製")
+            return
+        
+        from PySide6.QtWidgets import QApplication
+        clipboard = QApplication.clipboard()
+        clipboard.setText(content)
+        QMessageBox.information(self, "成功", "逐字稿已複製到剪貼簿")
     
     def append_handout_chunk(self, chunk: str):
         """追加講義片段（流式顯示）"""
@@ -1182,6 +1377,89 @@ class MainWindow(QMainWindow):
         if directory:
             self.screenshot_save_dir_input.setText(directory)
     
+    def load_settings(self):
+        """載入儲存的設定（如果沒有設定檔則使用預設值）"""
+        try:
+            # 載入 LLM 設定
+            llm_provider = self.settings.value("llm_provider", "Gemini")
+            if llm_provider and llm_provider in ["Gemini", "Claude", "本地 LLM"]:
+                index = self.llm_provider_combo.findText(llm_provider)
+                if index >= 0:
+                    self.llm_provider_combo.setCurrentIndex(index)
+            
+            llm_model = self.settings.value("llm_model", "")
+            if llm_model:
+                index = self.llm_model_combo.findText(llm_model)
+                if index >= 0:
+                    self.llm_model_combo.setCurrentIndex(index)
+            
+            # 載入 API 金鑰（加密儲存，這裡簡化處理）
+            gemini_key = self.settings.value("gemini_key", "")
+            if gemini_key:
+                self.gemini_key_input.setText(gemini_key)
+            
+            claude_key = self.settings.value("claude_key", "")
+            if claude_key:
+                self.claude_key_input.setText(claude_key)
+            
+            local_api_base = self.settings.value("local_api_base", "http://localhost:11434/v1")
+            if local_api_base:
+                self.local_api_base_input.setText(local_api_base)
+            
+            # 載入 STT 設定
+            stt_method = self.settings.value("stt_method", "本地模型辨識 (Local Whisper)")
+            if stt_method:
+                index = self.stt_method_combo.findText(stt_method)
+                if index >= 0:
+                    self.stt_method_combo.setCurrentIndex(index)
+            
+            whisper_model = self.settings.value("whisper_model", "base")
+            if whisper_model:
+                index = self.whisper_model_combo.findText(whisper_model)
+                if index >= 0:
+                    self.whisper_model_combo.setCurrentIndex(index)
+            
+            whisper_device = self.settings.value("whisper_device", "自動偵測")
+            if whisper_device:
+                index = self.whisper_device_combo.findText(whisper_device)
+                if index >= 0:
+                    self.whisper_device_combo.setCurrentIndex(index)
+            
+            whisper_language = self.settings.value("whisper_language", "繁體中文 + 英文 (zh,en)")
+            if whisper_language:
+                index = self.whisper_language_combo.findText(whisper_language)
+                if index >= 0:
+                    self.whisper_language_combo.setCurrentIndex(index)
+            
+            openai_key = self.settings.value("openai_key", "")
+            if openai_key:
+                self.openai_key_input.setText(openai_key)
+        except Exception as e:
+            # 如果載入設定失敗，使用預設值（不顯示錯誤，靜默處理）
+            pass
+    
+    def save_settings(self):
+        """儲存當前設定"""
+        try:
+            # 儲存 LLM 設定
+            self.settings.setValue("llm_provider", self.llm_provider_combo.currentText())
+            self.settings.setValue("llm_model", self.llm_model_combo.currentText())
+            self.settings.setValue("gemini_key", self.gemini_key_input.text())
+            self.settings.setValue("claude_key", self.claude_key_input.text())
+            self.settings.setValue("local_api_base", self.local_api_base_input.text())
+            
+            # 儲存 STT 設定
+            self.settings.setValue("stt_method", self.stt_method_combo.currentText())
+            self.settings.setValue("whisper_model", self.whisper_model_combo.currentText())
+            self.settings.setValue("whisper_device", self.whisper_device_combo.currentText())
+            self.settings.setValue("whisper_language", self.whisper_language_combo.currentText())
+            self.settings.setValue("openai_key", self.openai_key_input.text())
+            
+            self.settings.sync()  # 立即寫入
+        except Exception as e:
+            # 如果儲存失敗，靜默處理（不影響正常使用）
+            pass
+    
     def save_transcript(self):
         """儲存逐字稿"""
         content = self.transcript_text.toPlainText()
@@ -1189,10 +1467,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "沒有逐字稿可儲存")
             return
         
+        # 生成預設檔名
+        default_filename = self._get_default_filename("_transcript.txt")
+        
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "儲存逐字稿",
-            "",
+            default_filename,
             "文字檔案 (*.txt);;所有檔案 (*.*)"
         )
         
@@ -1234,6 +1515,83 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.log_message(f"自動儲存失敗: {str(e)}")
     
+    def auto_save_single_item(self, source: str, result: str, transcript: str = ""):
+        """批次處理中單個項目的自動儲存（講義和逐字稿）"""
+        save_dir = self.auto_save_dir_input.text().strip()
+        if not save_dir or not os.path.exists(save_dir):
+            self.log_message("⚠ 自動儲存目錄未設定或不存在，跳過自動儲存")
+            return
+        
+        try:
+            from utils import sanitize_filename
+            from pathlib import Path
+            
+            # 從來源路徑提取檔名
+            if source.startswith("http"):
+                # YouTube URL，使用時間戳
+                import time
+                filename_base = f"youtube_{time.strftime('%Y%m%d_%H%M%S')}"
+            else:
+                # 本地檔案，使用原始檔名
+                filename_base = Path(source).stem
+                filename_base = sanitize_filename(filename_base)
+            
+            format_text = self.batch_save_format_combo.currentText()
+            
+            # 儲存講義
+            try:
+                if "Markdown" in format_text:
+                    file_path = os.path.join(save_dir, f"{filename_base}.md")
+                    with open(file_path, 'w', encoding='utf-8') as f:
+                        f.write(result)
+                    self.log_message(f"✓ 已儲存講義: {file_path}")
+                elif "DOC" in format_text:
+                    file_path = os.path.join(save_dir, f"{filename_base}.docx")
+                    self._save_as_doc_internal(result, file_path)
+                    self.log_message(f"✓ 已儲存講義: {file_path}")
+                elif "PDF" in format_text:
+                    file_path = os.path.join(save_dir, f"{filename_base}.pdf")
+                    self._save_as_pdf_internal(result, file_path)
+                    self.log_message(f"✓ 已儲存講義: {file_path}")
+                elif "HTML" in format_text:
+                    file_path = os.path.join(save_dir, f"{filename_base}.html")
+                    self._save_as_html_internal(result, file_path)
+                    self.log_message(f"✓ 已儲存講義: {file_path}")
+            except Exception as e:
+                self.log_message(f"✗ 儲存講義失敗 ({source}): {str(e)}")
+            
+            # 儲存逐字稿（如果有）
+            if transcript and transcript.strip():
+                try:
+                    transcript_path = os.path.join(save_dir, f"{filename_base}_transcript.txt")
+                    with open(transcript_path, 'w', encoding='utf-8') as f:
+                        f.write(transcript)
+                    self.log_message(f"✓ 已儲存逐字稿: {transcript_path}")
+                except Exception as e:
+                    self.log_message(f"✗ 儲存逐字稿失敗 ({source}): {str(e)}")
+        except Exception as e:
+            self.log_message(f"✗ 自動儲存失敗 ({source}): {str(e)}")
+    
+    def _get_default_filename(self, extension: str) -> str:
+        """生成預設檔名（基於當前處理的檔案）"""
+        if self.current_source_path:
+            from utils import sanitize_filename
+            from pathlib import Path
+            
+            if self.current_source_path.startswith("http"):
+                # YouTube URL，使用時間戳
+                import time
+                return f"youtube_{time.strftime('%Y%m%d_%H%M%S')}{extension}"
+            else:
+                # 本地檔案，使用原始檔名
+                filename_base = Path(self.current_source_path).stem
+                filename_base = sanitize_filename(filename_base)
+                return f"{filename_base}{extension}"
+        else:
+            # 沒有來源檔案，使用時間戳
+            import time
+            return f"handout_{time.strftime('%Y%m%d_%H%M%S')}{extension}"
+    
     def save_as_markdown(self):
         """儲存為 Markdown"""
         content = self.output_text.toPlainText()
@@ -1241,10 +1599,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "沒有內容可儲存")
             return
         
+        # 生成預設檔名
+        default_filename = self._get_default_filename(".md")
+        
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "儲存 Markdown 檔案",
-            "",
+            default_filename,
             "Markdown 檔案 (*.md);;所有檔案 (*.*)"
         )
         
@@ -1277,10 +1638,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "沒有內容可儲存")
             return
         
+        # 生成預設檔名
+        default_filename = self._get_default_filename(".docx")
+        
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "儲存 DOC 檔案",
-            "",
+            default_filename,
             "Word 檔案 (*.docx);;所有檔案 (*.*)"
         )
         
@@ -1365,10 +1729,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "沒有內容可儲存")
             return
         
+        # 生成預設檔名
+        default_filename = self._get_default_filename(".html")
+        
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "儲存 HTML 檔案",
-            "",
+            default_filename,
             "HTML 檔案 (*.html);;所有檔案 (*.*)"
         )
         
@@ -1490,10 +1857,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "沒有內容可儲存")
             return
         
+        # 生成預設檔名
+        default_filename = self._get_default_filename(".pdf")
+        
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "儲存 PDF 檔案",
-            "",
+            default_filename,
             "PDF 檔案 (*.pdf);;所有檔案 (*.*)"
         )
         

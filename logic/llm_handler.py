@@ -66,10 +66,20 @@ class LLMHandler:
             if not self.gemini_client:
                 return None, "未提供 Gemini API 金鑰或客戶端初始化失敗"
             
-            system_prompt = (
-                "你是一位專業的教學助理。請閱讀以下內容，並將其整理成一份完整的學習講義，"
-                "使用繁體中文（繁體中文）撰寫。請使用 Markdown 格式，包括標題、摘要、"
-                "重點（項目符號）和結論。"
+            # 使用自訂提示詞（如果提供），否則使用預設
+            system_prompt = custom_system_prompt if custom_system_prompt else (
+                "# Role (角色設定)\n"
+                "你是一位知識萃取專家與資深的課程助教。你擅長將雜亂的口語內容、逐字稿或長篇文章，轉化為結構嚴謹、邏輯清晰且具備高度實操價值的「專業學習講義」。\n\n"
+                "# Task (任務)\n"
+                "請閱讀我提供的內容，整理出一份完整的【深度學習講義】。\n\n"
+                "# Content Requirements (內容要求 - 關鍵)\n"
+                "為了避免內容過於空泛，請嚴格遵守以下原則：\n"
+                "1.  **拒絕流水帳摘要**：不要只概括「講了什麼」，重點要放在「核心觀點」與「背後的邏輯」。\n"
+                "2.  **保留「怎麼做」(How-To)**：如果文中有提到具體的步驟、方法論、流程或技巧，必須詳細列出，不能省略。\n"
+                "3.  **提取案例與故事 (Case Studies)**：文若有提及具體的例子、故事或數據來佐證觀點，請務必簡要記錄，這對理解概念至關重要。\n"
+                "4.  **對比與警示 (Nuance)**：特別留意文中提到的「常見錯誤」、「誤區」、「注意事項」或「正確vs錯誤」的對比，並將其標示出來。\n\n"
+                "# Output Format (輸出格式)\n"
+                "請使用繁體中文 (Traditional Chinese) 並採用 Markdown 格式。"
             )
             
             prompt = f"{system_prompt}\n\n內容：\n{text}"
@@ -98,33 +108,63 @@ class LLMHandler:
                 "parts": [{"text": prompt}]
             })
             
+            # 使用自訂提示詞（如果提供）
+            if custom_system_prompt:
+                system_prompt = custom_system_prompt
+            
             # 生成回應
             # 注意：根據實際的 google-genai 套件版本，API 可能有所不同
             # 如果遇到錯誤，請參考官方文檔：https://github.com/google/generative-ai-python
             try:
-                # 嘗試標準 API 調用
+                # 構建配置（根據模型版本決定是否啟用思考模式）
+                config = {
+                    "max_output_tokens": 8192,  # 設定最大輸出長度
+                }
+                # 如果是 Gemini 3 Pro，啟用高度思考模式
+                if "gemini-3-pro" in model.lower():
+                    config["thinking_level"] = "HIGH"
+                
+                # 嘗試標準 API 調用（使用最大輸出長度）
                 response = self.gemini_client.models.generate_content(
                     model=model,
                     contents=contents,
                     system_instruction=system_prompt,
                     temperature=0.7,
+                    config=config
                 )
                 result_text = response.text
             except Exception as api_error:
                 # 如果標準格式失敗，嘗試其他可能的格式
                 try:
+                    # 構建配置
+                    config = {
+                        "system_instruction": system_prompt,
+                        "temperature": 0.7,
+                        "max_output_tokens": 8192,
+                    }
+                    # 如果是 Gemini 3 Pro，啟用高度思考模式
+                    if "gemini-3-pro" in model.lower():
+                        config["thinking_level"] = "HIGH"
+                    
                     # 嘗試使用 config 參數
                     response = self.gemini_client.models.generate_content(
                         model=model,
                         contents=contents,
-                        config={
-                            "system_instruction": system_prompt,
-                            "temperature": 0.7,
-                        }
+                        config=config
                     )
                     result_text = response.text
                 except Exception as e:
-                    return None, f"Gemini API 調用失敗: {str(api_error)}。請檢查 google-genai 套件版本和 API 文檔。"
+                    # 如果 config 失敗，嘗試不使用 config
+                    try:
+                        response = self.gemini_client.models.generate_content(
+                            model=model,
+                            contents=contents,
+                            system_instruction=system_prompt,
+                            temperature=0.7,
+                        )
+                        result_text = response.text
+                    except Exception as e2:
+                        return None, f"Gemini API 調用失敗: {str(api_error)}。請檢查 google-genai 套件版本和 API 文檔。"
             
             # 在生成的講義中插入截圖的 Markdown 引用
             if screenshot_paths:
@@ -140,7 +180,12 @@ class LLMHandler:
             error_msg = f"Gemini 生成失敗: {str(e)}"
             return None, error_msg
     
-    def generate_with_gemini_audio(self, audio_path: str, model: str = "gemini-2.0-flash-exp") -> Tuple[Optional[str], Optional[str]]:
+    def generate_with_gemini_audio(
+        self, 
+        audio_path: str, 
+        model: str = "gemini-2.0-flash-exp",
+        custom_system_prompt: Optional[str] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """
         使用 Gemini 原生多模態模式（直接處理音訊）
         
@@ -155,10 +200,20 @@ class LLMHandler:
             if not self.gemini_client:
                 return None, "未提供 Gemini API 金鑰或客戶端初始化失敗"
             
-            system_prompt = (
-                "你是一位專業的教學助理。請聆聽以下音訊內容，並將其整理成一份完整的學習講義，"
-                "使用繁體中文（繁體中文）撰寫。請使用 Markdown 格式，包括標題、摘要、"
-                "重點（項目符號）和結論。"
+            # 使用自訂提示詞（如果提供），否則使用預設
+            system_prompt = custom_system_prompt if custom_system_prompt else (
+                "# Role (角色設定)\n"
+                "你是一位知識萃取專家與資深的課程助教。你擅長將雜亂的口語內容、逐字稿或長篇文章，轉化為結構嚴謹、邏輯清晰且具備高度實操價值的「專業學習講義」。\n\n"
+                "# Task (任務)\n"
+                "請聆聽我提供的音訊內容，整理出一份完整的【深度學習講義】。\n\n"
+                "# Content Requirements (內容要求 - 關鍵)\n"
+                "為了避免內容過於空泛，請嚴格遵守以下原則：\n"
+                "1.  **拒絕流水帳摘要**：不要只概括「講了什麼」，重點要放在「核心觀點」與「背後的邏輯」。\n"
+                "2.  **保留「怎麼做」(How-To)**：如果文中有提到具體的步驟、方法論、流程或技巧，必須詳細列出，不能省略。\n"
+                "3.  **提取案例與故事 (Case Studies)**：文若有提及具體的例子、故事或數據來佐證觀點，請務必簡要記錄，這對理解概念至關重要。\n"
+                "4.  **對比與警示 (Nuance)**：特別留意文中提到的「常見錯誤」、「誤區」、「注意事項」或「正確vs錯誤」的對比，並將其標示出來。\n\n"
+                "# Output Format (輸出格式)\n"
+                "請使用繁體中文 (Traditional Chinese) 並採用 Markdown 格式。"
             )
             
             prompt = "請分析以下音訊內容並生成學習講義："
@@ -180,29 +235,49 @@ class LLMHandler:
                     ]
                 }]
                 
-                # 生成回應
+                # 生成回應（使用最大輸出長度）
                 try:
                     response = self.gemini_client.models.generate_content(
                         model=model,
                         contents=contents,
                         system_instruction=system_prompt,
                         temperature=0.7,
+                        config={
+                            "max_output_tokens": 8192,  # 設定最大輸出長度
+                        }
                     )
                     return response.text, None
                 except Exception as api_error:
                     # 如果標準格式失敗，嘗試其他可能的格式
+                    # 構建配置
+                    config = {
+                        "system_instruction": system_prompt,
+                        "temperature": 0.7,
+                        "max_output_tokens": 8192,
+                    }
+                    # 如果是 Gemini 3 Pro，啟用高度思考模式
+                    if "gemini-3-pro" in model.lower():
+                        config["thinking_level"] = "HIGH"
+                    
                     try:
                         response = self.gemini_client.models.generate_content(
                             model=model,
                             contents=contents,
-                            config={
-                                "system_instruction": system_prompt,
-                                "temperature": 0.7,
-                            }
+                            config=config
                         )
                         return response.text, None
                     except Exception as e:
-                        return None, f"Gemini API 調用失敗: {str(api_error)}。請檢查 google-genai 套件版本和 API 文檔。"
+                        # 如果 config 失敗，嘗試不使用 config
+                        try:
+                            response = self.gemini_client.models.generate_content(
+                                model=model,
+                                contents=contents,
+                                system_instruction=system_prompt,
+                                temperature=0.7,
+                            )
+                            return response.text, None
+                        except Exception as e2:
+                            return None, f"Gemini API 調用失敗: {str(api_error)}。請檢查 google-genai 套件版本和 API 文檔。"
                 
             except Exception as e:
                 return None, f"讀取音訊檔案失敗: {str(e)}"
@@ -265,7 +340,7 @@ class LLMHandler:
             
             message = client.messages.create(
                 model=model,
-                max_tokens=4096,
+                max_tokens=200000,  # Claude 3.7 Sonnet 支援最大 200K tokens 輸出
                 system=system_prompt,
                 messages=[
                     {
@@ -317,10 +392,20 @@ class LLMHandler:
                 base_url=self.local_api_base
             )
             
+            # 使用自訂提示詞（如果提供），否則使用預設
             system_prompt = custom_system_prompt if custom_system_prompt else (
-                "你是一位專業的教學助理。請閱讀以下內容，並將其整理成一份完整的學習講義，"
-                "使用繁體中文（繁體中文）撰寫。請使用 Markdown 格式，包括標題、摘要、"
-                "重點（項目符號）和結論。"
+                "# Role (角色設定)\n"
+                "你是一位知識萃取專家與資深的課程助教。你擅長將雜亂的口語內容、逐字稿或長篇文章，轉化為結構嚴謹、邏輯清晰且具備高度實操價值的「專業學習講義」。\n\n"
+                "# Task (任務)\n"
+                "請閱讀我提供的內容，整理出一份完整的【深度學習講義】。\n\n"
+                "# Content Requirements (內容要求 - 關鍵)\n"
+                "為了避免內容過於空泛，請嚴格遵守以下原則：\n"
+                "1.  **拒絕流水帳摘要**：不要只概括「講了什麼」，重點要放在「核心觀點」與「背後的邏輯」。\n"
+                "2.  **保留「怎麼做」(How-To)**：如果文中有提到具體的步驟、方法論、流程或技巧，必須詳細列出，不能省略。\n"
+                "3.  **提取案例與故事 (Case Studies)**：文若有提及具體的例子、故事或數據來佐證觀點，請務必簡要記錄，這對理解概念至關重要。\n"
+                "4.  **對比與警示 (Nuance)**：特別留意文中提到的「常見錯誤」、「誤區」、「注意事項」或「正確vs錯誤」的對比，並將其標示出來。\n\n"
+                "# Output Format (輸出格式)\n"
+                "請使用繁體中文 (Traditional Chinese) 並採用 Markdown 格式。"
             )
             
             response = client.chat.completions.create(
@@ -330,7 +415,7 @@ class LLMHandler:
                     {"role": "user", "content": f"請分析以下內容並生成學習講義：\n\n{text}"}
                 ],
                 temperature=0.7,
-                max_tokens=4096
+                max_tokens=32768  # 本地 LLM 通常支援較大的輸出長度，設為 32K
             )
             
             result_text = response.choices[0].message.content
