@@ -102,68 +102,73 @@ class LLMHandler:
                     except Exception as e:
                         print(f"讀取截圖失敗 {img_path}: {str(e)}")
             
+            # 將系統指令合併到提示詞中（因為某些版本的 google-genai 不支持 system_instruction 參數）
+            full_prompt = f"{system_prompt}\n\n{prompt}"
+            
             # 添加文字內容
             contents.append({
                 "role": "user",
-                "parts": [{"text": prompt}]
+                "parts": [{"text": full_prompt}]
             })
-            
-            # 使用自訂提示詞（如果提供）
-            if custom_system_prompt:
-                system_prompt = custom_system_prompt
             
             # 生成回應
             # 注意：根據實際的 google-genai 套件版本，API 可能有所不同
             # 如果遇到錯誤，請參考官方文檔：https://github.com/google/generative-ai-python
             try:
-                # 構建配置（根據模型版本決定是否啟用思考模式）
-                config = {
-                    "max_output_tokens": 8192,  # 設定最大輸出長度
-                }
+                # 構建配置
+                from google.genai import types
+                config = types.GenerateContentConfig(
+                    max_output_tokens=8192,  # 設定最大輸出長度
+                    temperature=0.7,  # 設定溫度
+                )
+                
                 # 如果是 Gemini 3 Pro，啟用高度思考模式
                 if "gemini-3-pro" in model.lower():
-                    config["thinking_level"] = "HIGH"
+                    config.thinking_config = types.ThinkingConfig(
+                        thinking_level=types.ThinkingLevel.HIGH
+                    )
                 
-                # 嘗試標準 API 調用（使用最大輸出長度）
+                # 嘗試標準 API 調用（所有參數都在 config 中）
                 response = self.gemini_client.models.generate_content(
                     model=model,
                     contents=contents,
-                    system_instruction=system_prompt,
-                    temperature=0.7,
                     config=config
                 )
                 result_text = response.text
             except Exception as api_error:
-                # 如果標準格式失敗，嘗試其他可能的格式
+                # 檢查是否為配額超限錯誤 (429)
+                error_str = str(api_error)
+                if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str or "quota" in error_str.lower():
+                    return None, (
+                        "Gemini API 配額已用盡 (429 RESOURCE_EXHAUSTED)。\n"
+                        "請檢查：\n"
+                        "1. API 使用量：https://ai.dev/usage?tab=rate-limit\n"
+                        "2. 配額限制：https://ai.google.dev/gemini-api/docs/rate-limits\n"
+                        "3. 可能需要升級 API 計劃或等待配額重置"
+                    )
+                
+                # 如果標準格式失敗（可能是 thinking_config 不被支持），嘗試不使用 thinking_config
                 try:
-                    # 構建配置
-                    config = {
-                        "system_instruction": system_prompt,
-                        "temperature": 0.7,
-                        "max_output_tokens": 8192,
-                    }
-                    # 如果是 Gemini 3 Pro，啟用高度思考模式
-                    if "gemini-3-pro" in model.lower():
-                        config["thinking_level"] = "HIGH"
-                    
-                    # 嘗試使用 config 參數
+                    # 重新構建配置，但不包含 thinking_config
+                    config = types.GenerateContentConfig(
+                        max_output_tokens=8192,
+                        temperature=0.7,
+                    )
                     response = self.gemini_client.models.generate_content(
                         model=model,
                         contents=contents,
                         config=config
                     )
                     result_text = response.text
-                except Exception as e:
-                    # 如果 config 失敗，嘗試不使用 config
+                except Exception as e2:
+                    # 如果還是不行，嘗試完全不使用 config
                     try:
                         response = self.gemini_client.models.generate_content(
                             model=model,
-                            contents=contents,
-                            system_instruction=system_prompt,
-                            temperature=0.7,
+                            contents=contents
                         )
                         result_text = response.text
-                    except Exception as e2:
+                    except Exception as e3:
                         return None, f"Gemini API 調用失敗: {str(api_error)}。請檢查 google-genai 套件版本和 API 文檔。"
             
             # 在生成的講義中插入截圖的 Markdown 引用
@@ -218,46 +223,67 @@ class LLMHandler:
             
             prompt = "請分析以下音訊內容並生成學習講義："
             
-            # 讀取音訊檔案
+            # 將系統指令合併到提示詞中
+            full_prompt = f"{system_prompt}\n\n{prompt}"
+            
+            # 讀取音訊檔案並上傳
             try:
-                with open(audio_path, 'rb') as f:
-                    audio_data = f.read()
-                
                 # 判斷音訊格式
                 ext = os.path.splitext(audio_path)[1].lower()
                 mime_type = "audio/mpeg" if ext in ['.mp3', '.mpeg'] else "audio/mp4" if ext == '.m4a' else "audio/wav"
                 
-                contents = [{
-                    "role": "user",
-                    "parts": [
-                        {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(audio_data).decode()}},
-                        {"text": prompt}
-                    ]
-                }]
-                
-                # 生成回應（使用最大輸出長度）
+                # 方法1：嘗試使用文件上傳方式（推薦用於大文件）
                 try:
-                    response = self.gemini_client.models.generate_content(
-                        model=model,
-                        contents=contents,
-                        system_instruction=system_prompt,
-                        temperature=0.7,
-                        config={
-                            "max_output_tokens": 8192,  # 設定最大輸出長度
-                        }
-                    )
-                    return response.text, None
-                except Exception as api_error:
-                    # 如果標準格式失敗，嘗試其他可能的格式
-                    # 構建配置
+                    # 上傳音訊文件（處理 Unicode 路徑問題）
+                    from google.genai import types
+                    from pathlib import Path
+                    import tempfile
+                    import shutil
+                    
+                    upload_config = types.UploadFileConfig(mime_type=mime_type)
+                    temp_path = None  # 用於追蹤臨時文件
+                    
+                    # 嘗試使用 Path 對象上傳
+                    try:
+                        audio_path_obj = Path(audio_path)
+                        uploaded_file = self.gemini_client.files.upload(
+                            file=audio_path_obj,
+                            config=upload_config
+                        )
+                    except (UnicodeEncodeError, UnicodeError, Exception) as unicode_error:
+                        # 如果 Path 對象失敗（可能是編碼問題），創建臨時文件副本
+                        temp_dir = tempfile.gettempdir()
+                        temp_filename = f"audio_upload_{int(time.time())}{ext}"
+                        temp_path = os.path.join(temp_dir, temp_filename)
+                        
+                        # 複製文件到臨時位置（使用 ASCII 安全的文件名）
+                        shutil.copy2(audio_path, temp_path)
+                        
+                        # 使用臨時文件上傳
+                        uploaded_file = self.gemini_client.files.upload(
+                            file=temp_path,
+                            config=upload_config
+                        )
+                    
+                    # 等待文件處理完成
+                    while uploaded_file.state.name == "PROCESSING":
+                        time.sleep(1)
+                        uploaded_file = self.gemini_client.files.get(name=uploaded_file.name)
+                    
+                    if uploaded_file.state.name == "FAILED":
+                        raise Exception(f"文件上傳失敗: {uploaded_file.error}")
+                    
+                    # 使用上傳的文件
+                    contents = [
+                        uploaded_file,
+                        full_prompt
+                    ]
+                    
+                    # 生成回應
                     config = {
-                        "system_instruction": system_prompt,
-                        "temperature": 0.7,
                         "max_output_tokens": 8192,
+                        "temperature": 0.7,
                     }
-                    # 如果是 Gemini 3 Pro，啟用高度思考模式
-                    if "gemini-3-pro" in model.lower():
-                        config["thinking_level"] = "HIGH"
                     
                     try:
                         response = self.gemini_client.models.generate_content(
@@ -265,15 +291,104 @@ class LLMHandler:
                             contents=contents,
                             config=config
                         )
+                        
+                        result_text = response.text
+                        
+                        # 清理上傳的文件
+                        try:
+                            self.gemini_client.files.delete(name=uploaded_file.name)
+                        except:
+                            pass
+                        
+                        # 清理臨時文件（如果有的話）
+                        if temp_path and os.path.exists(temp_path):
+                            try:
+                                os.remove(temp_path)
+                            except:
+                                pass
+                        
+                        return result_text, None
+                    except Exception as gen_error:
+                        # 檢查是否為配額超限錯誤 (429)
+                        error_str = str(gen_error)
+                        if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str or "quota" in error_str.lower():
+                            # 清理上傳的文件和臨時文件
+                            try:
+                                self.gemini_client.files.delete(name=uploaded_file.name)
+                            except:
+                                pass
+                            if temp_path and os.path.exists(temp_path):
+                                try:
+                                    os.remove(temp_path)
+                                except:
+                                    pass
+                            return None, (
+                                "Gemini API 配額已用盡 (429 RESOURCE_EXHAUSTED)。\n"
+                                "請檢查：\n"
+                                "1. API 使用量：https://ai.dev/usage?tab=rate-limit\n"
+                                "2. 配額限制：https://ai.google.dev/gemini-api/docs/rate-limits\n"
+                                "3. 可能需要升級 API 計劃或等待配額重置"
+                            )
+                        raise  # 重新拋出其他錯誤
+                    
+                except Exception as upload_error:
+                    # 檢查是否為配額超限錯誤 (429)
+                    error_str = str(upload_error)
+                    if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str or "quota" in error_str.lower():
+                        return None, (
+                            "Gemini API 配額已用盡 (429 RESOURCE_EXHAUSTED)。\n"
+                            "請檢查：\n"
+                            "1. API 使用量：https://ai.dev/usage?tab=rate-limit\n"
+                            "2. 配額限制：https://ai.google.dev/gemini-api/docs/rate-limits\n"
+                            "3. 可能需要升級 API 計劃或等待配額重置"
+                        )
+                    # 方法2：如果上傳失敗，嘗試使用 inline_data（適用於小文件）
+                    with open(audio_path, 'rb') as f:
+                        audio_data = f.read()
+                    
+                    # 檢查文件大小，如果太大則提示使用上傳方式
+                    file_size_mb = len(audio_data) / (1024 * 1024)
+                    if file_size_mb > 20:  # 超過 20MB 建議使用上傳方式
+                        return None, f"音訊檔案過大 ({file_size_mb:.2f}MB)，建議使用文件上傳方式。錯誤: {str(upload_error)}"
+                    
+                    contents = [{
+                        "role": "user",
+                        "parts": [
+                            {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(audio_data).decode()}},
+                            {"text": full_prompt}
+                        ]
+                    }]
+                    
+                    # 生成回應
+                    try:
+                        config = {
+                            "max_output_tokens": 8192,
+                            "temperature": 0.7,
+                        }
+                        
+                        response = self.gemini_client.models.generate_content(
+                            model=model,
+                            contents=contents,
+                            config=config
+                        )
                         return response.text, None
-                    except Exception as e:
-                        # 如果 config 失敗，嘗試不使用 config
+                    except Exception as api_error:
+                        # 檢查是否為配額超限錯誤 (429)
+                        error_str = str(api_error)
+                        if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str or "quota" in error_str.lower():
+                            return None, (
+                                "Gemini API 配額已用盡 (429 RESOURCE_EXHAUSTED)。\n"
+                                "請檢查：\n"
+                                "1. API 使用量：https://ai.dev/usage?tab=rate-limit\n"
+                                "2. 配額限制：https://ai.google.dev/gemini-api/docs/rate-limits\n"
+                                "3. 可能需要升級 API 計劃或等待配額重置"
+                            )
+                        
+                        # 如果標準格式失敗，嘗試不使用 config
                         try:
                             response = self.gemini_client.models.generate_content(
                                 model=model,
-                                contents=contents,
-                                system_instruction=system_prompt,
-                                temperature=0.7,
+                                contents=contents
                             )
                             return response.text, None
                         except Exception as e2:
