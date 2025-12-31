@@ -11,6 +11,7 @@ from typing import Optional, Tuple, List, Dict
 import google.genai as genai
 from anthropic import Anthropic
 from openai import OpenAI
+from logic.prompts import DEFAULT_SYSTEM_PROMPT
 
 
 class LLMHandler:
@@ -67,20 +68,7 @@ class LLMHandler:
                 return None, "未提供 Gemini API 金鑰或客戶端初始化失敗"
             
             # 使用自訂提示詞（如果提供），否則使用預設
-            system_prompt = custom_system_prompt if custom_system_prompt else (
-                "# Role (角色設定)\n"
-                "你是一位知識萃取專家與資深的課程助教。你擅長將雜亂的口語內容、逐字稿或長篇文章，轉化為結構嚴謹、邏輯清晰且具備高度實操價值的「專業學習講義」。\n\n"
-                "# Task (任務)\n"
-                "請閱讀我提供的內容，整理出一份完整的【深度學習講義】。\n\n"
-                "# Content Requirements (內容要求 - 關鍵)\n"
-                "為了避免內容過於空泛，請嚴格遵守以下原則：\n"
-                "1.  **拒絕流水帳摘要**：不要只概括「講了什麼」，重點要放在「核心觀點」與「背後的邏輯」。\n"
-                "2.  **保留「怎麼做」(How-To)**：如果文中有提到具體的步驟、方法論、流程或技巧，必須詳細列出，不能省略。\n"
-                "3.  **提取案例與故事 (Case Studies)**：文若有提及具體的例子、故事或數據來佐證觀點，請務必簡要記錄，這對理解概念至關重要。\n"
-                "4.  **對比與警示 (Nuance)**：特別留意文中提到的「常見錯誤」、「誤區」、「注意事項」或「正確vs錯誤」的對比，並將其標示出來。\n\n"
-                "# Output Format (輸出格式)\n"
-                "請使用繁體中文 (Traditional Chinese) 並採用 Markdown 格式。"
-            )
+            system_prompt = custom_system_prompt if custom_system_prompt else DEFAULT_SYSTEM_PROMPT
             
             prompt = f"{system_prompt}\n\n內容：\n{text}"
             
@@ -122,8 +110,8 @@ class LLMHandler:
                     temperature=0.7,  # 設定溫度
                 )
                 
-                # 如果是 Gemini 3 Pro，啟用高度思考模式
-                if "gemini-3-pro" in model.lower():
+                # 如果模型名稱包含 think，啟用高度思考模式
+                if "think" in model.lower():
                     config.thinking_config = types.ThinkingConfig(
                         thinking_level=types.ThinkingLevel.HIGH
                     )
@@ -206,20 +194,7 @@ class LLMHandler:
                 return None, "未提供 Gemini API 金鑰或客戶端初始化失敗"
             
             # 使用自訂提示詞（如果提供），否則使用預設
-            system_prompt = custom_system_prompt if custom_system_prompt else (
-                "# Role (角色設定)\n"
-                "你是一位知識萃取專家與資深的課程助教。你擅長將雜亂的口語內容、逐字稿或長篇文章，轉化為結構嚴謹、邏輯清晰且具備高度實操價值的「專業學習講義」。\n\n"
-                "# Task (任務)\n"
-                "請聆聽我提供的音訊內容，整理出一份完整的【深度學習講義】。\n\n"
-                "# Content Requirements (內容要求 - 關鍵)\n"
-                "為了避免內容過於空泛，請嚴格遵守以下原則：\n"
-                "1.  **拒絕流水帳摘要**：不要只概括「講了什麼」，重點要放在「核心觀點」與「背後的邏輯」。\n"
-                "2.  **保留「怎麼做」(How-To)**：如果文中有提到具體的步驟、方法論、流程或技巧，必須詳細列出，不能省略。\n"
-                "3.  **提取案例與故事 (Case Studies)**：文若有提及具體的例子、故事或數據來佐證觀點，請務必簡要記錄，這對理解概念至關重要。\n"
-                "4.  **對比與警示 (Nuance)**：特別留意文中提到的「常見錯誤」、「誤區」、「注意事項」或「正確vs錯誤」的對比，並將其標示出來。\n\n"
-                "# Output Format (輸出格式)\n"
-                "請使用繁體中文 (Traditional Chinese) 並採用 Markdown 格式。"
-            )
+            system_prompt = custom_system_prompt if custom_system_prompt else DEFAULT_SYSTEM_PROMPT
             
             prompt = "請分析以下音訊內容並生成學習講義："
             
@@ -508,20 +483,7 @@ class LLMHandler:
             )
             
             # 使用自訂提示詞（如果提供），否則使用預設
-            system_prompt = custom_system_prompt if custom_system_prompt else (
-                "# Role (角色設定)\n"
-                "你是一位知識萃取專家與資深的課程助教。你擅長將雜亂的口語內容、逐字稿或長篇文章，轉化為結構嚴謹、邏輯清晰且具備高度實操價值的「專業學習講義」。\n\n"
-                "# Task (任務)\n"
-                "請閱讀我提供的內容，整理出一份完整的【深度學習講義】。\n\n"
-                "# Content Requirements (內容要求 - 關鍵)\n"
-                "為了避免內容過於空泛，請嚴格遵守以下原則：\n"
-                "1.  **拒絕流水帳摘要**：不要只概括「講了什麼」，重點要放在「核心觀點」與「背後的邏輯」。\n"
-                "2.  **保留「怎麼做」(How-To)**：如果文中有提到具體的步驟、方法論、流程或技巧，必須詳細列出，不能省略。\n"
-                "3.  **提取案例與故事 (Case Studies)**：文若有提及具體的例子、故事或數據來佐證觀點，請務必簡要記錄，這對理解概念至關重要。\n"
-                "4.  **對比與警示 (Nuance)**：特別留意文中提到的「常見錯誤」、「誤區」、「注意事項」或「正確vs錯誤」的對比，並將其標示出來。\n\n"
-                "# Output Format (輸出格式)\n"
-                "請使用繁體中文 (Traditional Chinese) 並採用 Markdown 格式。"
-            )
+            system_prompt = custom_system_prompt if custom_system_prompt else DEFAULT_SYSTEM_PROMPT
             
             response = client.chat.completions.create(
                 model=model,

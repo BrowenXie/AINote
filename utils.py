@@ -116,6 +116,31 @@ def check_ffmpeg_available() -> Tuple[bool, Optional[str]]:
         return False, f"檢查 FFmpeg 時發生錯誤: {str(e)}"
 
 
+def check_ffprobe_available() -> Tuple[bool, Optional[str]]:
+    """
+    檢查 ffprobe 是否可用
+    
+    Returns:
+        (是否可用, 錯誤訊息)
+    """
+    try:
+        import subprocess
+        result = subprocess.run(
+            ['ffprobe', '-version'],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        if result.returncode == 0:
+            return True, None
+        else:
+            return False, "ffprobe 未正確安裝"
+    except FileNotFoundError:
+        return False, "找不到 ffprobe，請確保已安裝並加入 PATH"
+    except Exception as e:
+        return False, f"檢查 ffprobe 時發生錯誤: {str(e)}"
+
+
 def format_duration(seconds: float) -> str:
     """
     格式化時間長度為可讀字串
@@ -134,4 +159,41 @@ def format_duration(seconds: float) -> str:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     else:
         return f"{minutes:02d}:{secs:02d}"
+
+
+def get_playlist_urls(playlist_url: str) -> list:
+    """
+    從 YouTube 播放清單獲取所有影片 URL
+    
+    Args:
+        playlist_url: 播放清單網址
+        
+    Returns:
+        影片網址列表
+    """
+    import yt_dlp
+    
+    try:
+        ydl_opts = {
+            'extract_flat': True,  # 不下載，只提取資訊
+            'quiet': True,
+            'no_warnings': True,
+        }
+        
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(playlist_url, download=False)
+            
+            if 'entries' in info:
+                urls = []
+                for entry in info['entries']:
+                    if entry and 'url' in entry:
+                        urls.append(entry['url'])
+                    elif entry and 'id' in entry:
+                        urls.append(f"https://www.youtube.com/watch?v={entry['id']}")
+                return urls
+            else:
+                return []
+    except Exception as e:
+        print(f"解析播放清單失敗: {str(e)}")
+        return []
 

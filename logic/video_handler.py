@@ -94,19 +94,19 @@ class VideoHandler:
             print(f"檢查字幕時發生錯誤: {str(e)}")
             return False
     
-    def download_youtube_audio(self, url: str, output_format: str = 'mp3') -> Optional[str]:
+    def download_youtube_audio(self, url: str, output_format: str = 'mp3', output_dir: Optional[str] = None) -> Optional[str]:
         """
         下載 YouTube 音訊
         
         Args:
             url: YouTube 網址
             output_format: 輸出格式（mp3, m4a）
-            
-        Returns:
-            下載的檔案路徑，如果失敗則返回 None
+            output_dir: 輸出目錄 (若為 None 使用 temp_dir)
         """
         try:
-            output_path = os.path.join(self.temp_dir, f"audio_{sanitize_filename(url[-11:])}.{output_format}")
+            target_dir = output_dir if output_dir else self.temp_dir
+            if output_dir: ensure_directory(output_dir)
+            output_path = os.path.join(target_dir, f"audio_{sanitize_filename(url[-11:])}.{output_format}")
             
             ydl_opts = {
                 'format': 'bestaudio/best',
@@ -135,20 +135,21 @@ class VideoHandler:
             print(f"下載音訊失敗: {str(e)}")
             return None
     
-    def extract_audio_from_video(self, video_path: str, output_format: str = 'mp3') -> Optional[str]:
+    def extract_audio_from_video(self, video_path: str, output_format: str = 'mp3', output_dir: Optional[str] = None) -> Optional[str]:
         """
         從本地影片檔案提取音訊
         
         Args:
             video_path: 影片檔案路徑
             output_format: 輸出音訊格式（mp3, wav）
-            
-        Returns:
-            提取的音訊檔案路徑，如果失敗則返回 None
+            output_dir: 輸出目錄
         """
         try:
+            target_dir = output_dir if output_dir else self.temp_dir
+            if output_dir: ensure_directory(output_dir)
+            
             output_path = os.path.join(
-                self.temp_dir,
+                target_dir,
                 f"audio_{Path(video_path).stem}.{output_format}"
             )
             
@@ -211,26 +212,26 @@ class VideoHandler:
                     'duration': duration,
                     'uploader': '本地檔案',
                 }
-        except FileNotFoundError as e:
-            print(f"獲取影片資訊失敗: 檔案不存在 - {str(e)}")
-            return None
         except Exception as e:
+            import traceback
             print(f"獲取影片資訊失敗: {str(e)}")
+            print(f"詳細錯誤資訊: {traceback.format_exc()}")
             return None
     
-    def download_youtube_video(self, url: str, output_format: str = 'mp4') -> Optional[str]:
+    def download_youtube_video(self, url: str, output_format: str = 'mp4', output_dir: Optional[str] = None) -> Optional[str]:
         """
         下載 YouTube 影片（用於截圖）
         
         Args:
             url: YouTube 網址
             output_format: 輸出格式（mp4）
-            
-        Returns:
-            下載的檔案路徑，如果失敗則返回 None
+            output_dir: 輸出目錄
         """
         try:
-            output_path = os.path.join(self.temp_dir, f"video_{sanitize_filename(url[-11:])}.{output_format}")
+            target_dir = output_dir if output_dir else self.temp_dir
+            if output_dir: ensure_directory(output_dir)
+            
+            output_path = os.path.join(target_dir, f"video_{sanitize_filename(url[-11:])}.{output_format}")
             
             ydl_opts = {
                 'format': 'best[height<=720]',  # 下載較低解析度以節省空間和時間

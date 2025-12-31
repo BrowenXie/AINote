@@ -19,366 +19,12 @@ from PySide6.QtGui import QFont
 from logic.video_handler import VideoHandler
 from logic.stt_handler import STTHandler
 from logic.llm_handler import LLMHandler
+from logic.processing_thread import ProcessingThread
+from logic.prompts import DEFAULT_SYSTEM_PROMPT
 from utils import (
     validate_youtube_url, get_file_size_mb, parse_srt_content,
-    check_ffmpeg_available, format_duration
+    check_ffmpeg_available, format_duration, sanitize_filename
 )
-
-
-class ProcessingThread(QThread):
-    """處理執行緒，用於非阻塞處理"""
-    log_signal = Signal(str)
-    status_signal = Signal(str)  # 狀態文字
-    finished_signal = Signal(str, bool)  # (結果, 是否成功)
-    screenshots_signal = Signal(list)  # 截圖路徑列表
-    transcript_signal = Signal(str)  # 逐字稿內容（增量更新）
-    transcript_chunk_signal = Signal(str)  # 逐字稿片段（用於流式顯示）
-    handout_chunk_signal = Signal(str)  # 講義片段（用於流式顯示）
-    batch_progress_signal = Signal(int, int)  # (當前, 總數)
-    batch_finished_signal = Signal(str, str, str, bool)  # (來源, 講義結果, 逐字稿, 是否成功)
-    llm_status_signal = Signal(str)  # LLM 生成狀態
-    
-    def __init__(
-        self,
-        video_handler: VideoHandler,
-        stt_handler: STTHandler,
-        llm_handler: LLMHandler,
-        input_sources: list,  # 改為列表以支援批次處理
-        is_youtube: bool,
-        stt_method: str,
-        llm_provider: str,
-        llm_model: str,
-        enable_screenshots: bool = False,
-        screenshot_interval: int = 60,
-        screenshot_save_dir: Optional[str] = None,
-        whisper_model_size: str = "base",
-        whisper_device: str = "cpu",
-        whisper_language: Optional[str] = None,
-        custom_prompt: Optional[str] = None
-    ):
-        super().__init__()
-        self.video_handler = video_handler
-        self.stt_handler = stt_handler
-        self.llm_handler = llm_handler
-        self.input_sources = input_sources if isinstance(input_sources, list) else [input_sources]
-        self.is_youtube = is_youtube
-        self.stt_method = stt_method
-        self.llm_provider = llm_provider
-        self.llm_model = llm_model
-        self.enable_screenshots = enable_screenshots
-        self.screenshot_interval = screenshot_interval
-        self.screenshot_save_dir = screenshot_save_dir
-        self.whisper_model_size = whisper_model_size
-        self.whisper_device = whisper_device
-        self.whisper_language = whisper_language
-        self.custom_prompt = custom_prompt
-    
-    def process_single_item(self, input_source: str) -> Tuple[Optional[Tuple[str, list, str]], bool, Optional[str]]:
-        """
-        處理單個輸入項目
-        
-        Returns:
-            ((結果文字, 截圖路徑列表, 逐字稿), 是否成功, 錯誤訊息) 或 (None, False, 錯誤訊息)
-        """
-        try:
-            # 步驟 1: 處理輸入
-            transcript_text = None
-            audio_path = None
-            video_path = None
-            srt_content = None
-            video_duration = 0
-            screenshot_paths = []
-            current_screenshots = []  # 儲存當前項目的截圖路徑
-            
-            if self.is_youtube:
-                # YouTube 處理
-                self.log_signal.emit(f"正在檢查 YouTube 字幕: {input_source}")
-                has_subtitles = self.video_handler.check_youtube_subtitles_available(input_source)
-                
-                if has_subtitles:
-                    self.log_signal.emit("發現字幕，正在下載...")
-                    srt_content = self.video_handler.download_youtube_subtitles(input_source)
-                    if srt_content:
-                        transcript_text = parse_srt_content(srt_content)
-                        self.log_signal.emit("字幕下載完成，已解析為文字")
-                        # 發送逐字稿信號
-                        self.transcript_signal.emit(transcript_text)
-                        
-                        # 獲取影片資訊以用於截圖
-                        if self.enable_screenshots:
-                            video_info = self.video_handler.get_video_info(input_source, is_youtube=True)
-                            if video_info:
-                                video_duration = video_info.get('duration', 0)
-                    else:
-                        self.log_signal.emit("字幕下載失敗，改為下載音訊...")
-                        audio_path = self.video_handler.download_youtube_audio(input_source)
-                else:
-                    self.log_signal.emit("未發現字幕，正在下載音訊...")
-                    audio_path = self.video_handler.download_youtube_audio(input_source)
-                
-                # 如果需要截圖，下載影片
-                if self.enable_screenshots and not video_path:
-                    self.log_signal.emit("正在下載影片以提取截圖...")
-                    video_path = self.video_handler.download_youtube_video(input_source)
-                    if video_path:
-                        video_info = self.video_handler.get_video_info(input_source, is_youtube=True)
-                        if video_info:
-                            video_duration = video_info.get('duration', 0)
-            else:
-                # 本地檔案處理
-                # 先檢查檔案是否存在
-                if not os.path.exists(input_source):
-                    error_msg = f"檔案不存在: {input_source}"
-                    self.log_signal.emit(f"錯誤: {error_msg}")
-                    return None, False, error_msg
-                
-                if not os.path.isfile(input_source):
-                    error_msg = f"不是有效檔案: {input_source}"
-                    self.log_signal.emit(f"錯誤: {error_msg}")
-                    return None, False, error_msg
-                
-                video_path = input_source  # 本地檔案本身就是影片
-                self.log_signal.emit("正在提取音訊...")
-                self.status_signal.emit("正在提取音訊...")
-                audio_path = self.video_handler.extract_audio_from_video(input_source)
-                if not audio_path:
-                    error_msg = "音訊提取失敗，請檢查檔案格式或 FFmpeg 是否正確安裝"
-                    self.log_signal.emit(f"錯誤: {error_msg}")
-                    return None, False, error_msg
-                
-                # 獲取影片資訊（用於截圖）
-                if self.enable_screenshots:
-                    # 確保使用正確的檔案路徑
-                    if video_path and os.path.exists(video_path):
-                        video_info = self.video_handler.get_video_info(video_path, is_youtube=False)
-                        if video_info:
-                            video_duration = video_info.get('duration', 0)
-                        else:
-                            # 如果獲取失敗，嘗試使用原始路徑
-                            self.log_signal.emit("警告: 無法獲取影片資訊，將跳過截圖功能")
-                            self.enable_screenshots = False
-                            video_duration = 0
-                    else:
-                        # 檔案路徑無效
-                        self.log_signal.emit(f"警告: 影片檔案不存在 ({video_path})，將跳過截圖功能")
-                        self.enable_screenshots = False
-                        video_duration = 0
-            
-            # 提取截圖（如果需要）- 改為時間間隔定時截圖（獨立運作）
-            if self.enable_screenshots and video_path and os.path.exists(video_path) and video_duration > 0:
-                self.log_signal.emit(f"正在按 {self.screenshot_interval} 秒間隔提取截圖...")
-                self.status_signal.emit(f"正在提取截圖（間隔 {self.screenshot_interval} 秒）...")
-                
-                # 確定儲存目錄和檔名前綴
-                save_dir = self.screenshot_save_dir if self.screenshot_save_dir else None
-                filename_prefix = None
-                
-                # 批次處理時，為每個檔案創建子資料夾或使用檔名前綴
-                is_batch = len(self.input_sources) > 1
-                if save_dir:
-                    from utils import sanitize_filename
-                    if is_batch:
-                        # 批次處理：為每個檔案創建子資料夾
-                        if self.is_youtube:
-                            file_id = sanitize_filename(input_source[-11:])
-                        else:
-                            file_id = sanitize_filename(Path(input_source).stem)
-                        save_dir = os.path.join(save_dir, file_id)
-                        os.makedirs(save_dir, exist_ok=True)
-                        filename_prefix = file_id  # 使用檔案名作為前綴
-                    else:
-                        # 非批次處理：使用檔名前綴
-                        if self.is_youtube:
-                            filename_prefix = sanitize_filename(input_source[-11:])
-                        else:
-                            filename_prefix = Path(input_source).stem
-                
-                screenshot_paths = self.video_handler.extract_frames_at_interval(
-                    video_path, 
-                    self.screenshot_interval, 
-                    video_duration,
-                    save_dir=save_dir,
-                    filename_prefix=filename_prefix
-                )
-                current_screenshots = screenshot_paths.copy()  # 保存當前截圖
-                self.log_signal.emit(f"已提取 {len(screenshot_paths)} 張截圖")
-                if save_dir:
-                    self.log_signal.emit(f"截圖已儲存至: {save_dir}")
-                self.status_signal.emit(f"已提取 {len(screenshot_paths)} 張截圖")
-            
-            # 步驟 2: 語音轉文字（如果需要）
-            if transcript_text is None:
-                if self.llm_provider == "Gemini" and self.stt_method == "Gemini 原生多模態":
-                    # 跳過 STT，直接使用 Gemini 處理音訊
-                    if not audio_path:
-                        error_msg = "無法使用 Gemini 原生多模態：音訊檔案不存在"
-                        self.log_signal.emit(f"錯誤: {error_msg}")
-                        return None, False, error_msg
-                    
-                    self.log_signal.emit("使用 Gemini 原生多模態處理音訊...")
-                    
-                    result, error = self.llm_handler.generate_with_gemini_audio(
-                        audio_path, self.llm_model, self.custom_prompt
-                    )
-                    
-                    if error:
-                        error_msg = f"LLM 生成失敗: {error}"
-                        self.log_signal.emit(f"錯誤: {error_msg}")
-                        return None, False, error_msg
-                    
-                    return (result, [], ""), True, None  # 返回結果、空截圖列表和空逐字稿（Gemini原生多模態沒有逐字稿）
-                else:
-                    # 需要進行 STT
-                    if not audio_path:
-                        error_msg = "無法進行語音辨識：音訊檔案不存在"
-                        self.log_signal.emit(f"錯誤: {error_msg}")
-                        return None, False, error_msg
-                    
-                    self.log_signal.emit(f"正在進行語音辨識 ({self.stt_method})...")
-                    self.status_signal.emit(f"正在進行語音辨識 ({self.stt_method})...")
-                    
-                    if self.stt_method == "本地模型辨識 (Local Whisper)":
-                        # 使用流式轉錄
-                        def transcript_callback(chunk, full_text):
-                            self.transcript_chunk_signal.emit(full_text)
-                        
-                        transcript_text, error = self.stt_handler.transcribe_local_whisper_streaming(
-                            audio_path, 
-                            model_size=self.whisper_model_size,
-                            device=self.whisper_device,
-                            language=self.whisper_language,
-                            callback=transcript_callback
-                        )
-                    elif self.stt_method == "雲端 API 轉錄 (OpenAI)":
-                        transcript_text, error = self.stt_handler.transcribe_openai_api(audio_path)
-                        # OpenAI API 不支援流式，直接發送完整結果
-                        if transcript_text:
-                            self.transcript_signal.emit(transcript_text)
-                    else:
-                        error = f"不支援的 STT 方法: {self.stt_method}"
-                        transcript_text = None
-                    
-                    if error or not transcript_text:
-                        error_msg = f"語音辨識失敗: {error if error else '未獲得轉錄結果'}"
-                        self.log_signal.emit(f"錯誤: {error_msg}")
-                        return None, False, error_msg
-                    
-                    self.log_signal.emit(f"語音辨識完成，共 {len(transcript_text)} 字元")
-                    self.status_signal.emit("語音辨識完成")
-                    # 發送完整逐字稿信號
-                    self.transcript_signal.emit(transcript_text)
-            
-            # 步驟 3: 生成講義
-            self.log_signal.emit(f"AI 正在撰寫講義 ({self.llm_provider})...")
-            self.llm_status_signal.emit("正在連接 AI 模型...")
-            
-            # 使用自訂提示詞或預設提示詞
-            system_prompt = self.custom_prompt if self.custom_prompt else None
-            
-            if self.llm_provider == "Gemini":
-                self.llm_status_signal.emit("正在發送請求到 Gemini...")
-                result, error = self.llm_handler.generate_with_gemini_text(
-                    transcript_text, self.llm_model, 
-                    screenshot_paths if self.enable_screenshots else None,
-                    system_prompt
-                )
-            elif self.llm_provider == "Claude":
-                self.llm_status_signal.emit("正在發送請求到 Claude...")
-                result, error = self.llm_handler.generate_with_claude(
-                    transcript_text, self.llm_model, 
-                    screenshot_paths if self.enable_screenshots else None,
-                    system_prompt
-                )
-            elif self.llm_provider == "本地 LLM":
-                self.llm_status_signal.emit("正在發送請求到本地 LLM...")
-                result, error = self.llm_handler.generate_with_local_llm(
-                    transcript_text, self.llm_model, 
-                    screenshot_paths if self.enable_screenshots else None,
-                    system_prompt
-                )
-            else:
-                error = f"不支援的 LLM 提供者: {self.llm_provider}"
-                result = None
-            
-            if error or not result:
-                error_msg = f"LLM 生成失敗: {error if error else '未獲得生成結果'}"
-                self.log_signal.emit(f"錯誤: {error_msg}")
-                return None, False, error_msg
-            
-            # 發送截圖信號
-            if current_screenshots:
-                self.screenshots_signal.emit(current_screenshots)
-            
-            # 返回結果、截圖和逐字稿
-            return (result, current_screenshots, transcript_text or ""), True, None
-            
-        except Exception as e:
-            error_msg = f"處理過程中發生異常: {str(e)}"
-            import traceback
-            self.log_signal.emit(f"錯誤: {error_msg}")
-            self.log_signal.emit(f"詳細錯誤: {traceback.format_exc()}")
-            return None, False, error_msg
-    
-    def run(self):
-        """執行處理流程（支援批次處理）"""
-        try:
-            total_items = len(self.input_sources)
-            self.log_signal.emit(f"開始批次處理，共 {total_items} 個項目...")
-            
-            all_results = []
-            
-            for idx, input_source in enumerate(self.input_sources, 1):
-                self.log_signal.emit(f"\n處理項目 {idx}/{total_items}: {input_source}")
-                self.batch_progress_signal.emit(idx, total_items)
-                
-                result_data, success, error_msg = self.process_single_item(input_source)
-                
-                if success and result_data:
-                    if isinstance(result_data, tuple):
-                        if len(result_data) >= 3:
-                            result, screenshots, transcript = result_data
-                        elif len(result_data) == 2:
-                            result, screenshots = result_data
-                            transcript = ""
-                        else:
-                            result = result_data[0] if result_data else ""
-                            screenshots = []
-                            transcript = ""
-                    else:
-                        result = result_data
-                        screenshots = []
-                        transcript = ""
-                    all_results.append((input_source, result, screenshots, transcript))
-                    self.batch_finished_signal.emit(input_source, result, transcript, True)
-                else:
-                    error_display = error_msg if error_msg else f"處理失敗: {input_source}"
-                    self.log_signal.emit(f"✗ 失敗: {input_source} - {error_display}")
-                    self.batch_finished_signal.emit(input_source, error_display, "", False)
-            
-            # 合併所有結果
-            if all_results:
-                final_result = "# 批次處理結果\n\n"
-                all_screenshots = []
-                for idx, item in enumerate(all_results, 1):
-                    if len(item) >= 4:
-                        source, result, screenshots, transcript = item
-                    elif len(item) == 3:
-                        source, result, screenshots = item
-                        transcript = ""
-                    else:
-                        source, result = item[:2]
-                        screenshots = []
-                        transcript = ""
-                    final_result += f"# 項目 {idx}: {source}\n\n{result}\n\n---\n\n"
-                    all_screenshots.extend(screenshots)
-                self.finished_signal.emit(final_result, True)
-                self.screenshots_signal.emit(all_screenshots)
-            else:
-                self.finished_signal.emit("所有項目處理失敗", False)
-                self.screenshots_signal.emit([])
-                
-        except Exception as e:
-            self.finished_signal.emit(f"批次處理過程中發生錯誤: {str(e)}", False)
 
 
 class MainWindow(QMainWindow):
@@ -441,8 +87,13 @@ class MainWindow(QMainWindow):
         youtube_layout = QVBoxLayout()
         youtube_layout.addWidget(QLabel("YouTube 網址："))
         self.youtube_input = QLineEdit()
-        self.youtube_input.setPlaceholderText("請輸入 YouTube 影片網址...")
-        youtube_layout.addWidget(self.youtube_input)
+        self.youtube_input.setPlaceholderText("請輸入 YouTube 影片網址 (支援播放清單)...")
+        youtube_input_layout = QHBoxLayout()
+        youtube_input_layout.addWidget(self.youtube_input)
+        self.add_youtube_batch_btn = QPushButton("加入批次列表")
+        self.add_youtube_batch_btn.clicked.connect(self.add_youtube_to_batch)
+        youtube_input_layout.addWidget(self.add_youtube_batch_btn)
+        youtube_layout.addLayout(youtube_input_layout)
         youtube_tab.setLayout(youtube_layout)
         self.input_tabs.addTab(youtube_tab, "YouTube 網址")
         
@@ -658,16 +309,34 @@ class MainWindow(QMainWindow):
         screenshot_save_widget.setLayout(screenshot_save_layout)
         advanced_layout.addRow("截圖儲存目錄：", screenshot_save_widget)
         
-        # 批次處理自動儲存
-        self.auto_save_batch_checkbox = QCheckBox("批次處理時自動儲存")
-        self.auto_save_batch_checkbox.setToolTip("批次處理完成後自動儲存每個結果")
+        # 批次儲存設定
+        self.auto_save_batch_checkbox = QCheckBox("批次處理自動儲存 (預設開啟)")
+        self.auto_save_batch_checkbox.setChecked(True)
+        self.auto_save_batch_checkbox.setVisible(False) # 隱藏但保留邏輯
         advanced_layout.addRow("自動儲存：", self.auto_save_batch_checkbox)
+        
+        # 逐字稿儲存選項
+        self.save_transcript_batch_checkbox = QCheckBox("批次處理同時儲存逐字稿 (.txt)")
+        self.save_transcript_batch_checkbox.setChecked(True)
+        advanced_layout.addRow("儲存逐字稿：", self.save_transcript_batch_checkbox)
         
         # 批次處理儲存格式選擇
         self.batch_save_format_combo = QComboBox()
         self.batch_save_format_combo.addItems(["Markdown (.md)", "DOC (.docx)", "PDF (.pdf)", "HTML (.html)"])
         self.batch_save_format_combo.setCurrentText("Markdown (.md)")
         advanced_layout.addRow("儲存格式：", self.batch_save_format_combo)
+
+        # 影片/音訊下載目錄 (新增)
+        self.download_dir_input = QLineEdit()
+        self.download_dir_input.setPlaceholderText("留空則下載到系統暫存區...")
+        download_dir_layout = QHBoxLayout()
+        download_dir_layout.addWidget(self.download_dir_input)
+        self.browse_download_dir_button = QPushButton("瀏覽...")
+        self.browse_download_dir_button.clicked.connect(self.browse_download_directory)
+        download_dir_layout.addWidget(self.browse_download_dir_button)
+        download_dir_widget = QWidget()
+        download_dir_widget.setLayout(download_dir_layout)
+        advanced_layout.addRow("下載目錄：", download_dir_widget)
         
         self.auto_save_dir_input = QLineEdit()
         self.auto_save_dir_input.setPlaceholderText("選擇自動儲存目錄...")
@@ -679,48 +348,17 @@ class MainWindow(QMainWindow):
         auto_save_widget = QWidget()
         auto_save_widget.setLayout(auto_save_layout)
         advanced_layout.addRow("儲存目錄：", auto_save_widget)
+
+        # 中斷點續傳
+        self.resume_mode_checkbox = QCheckBox("啟用中斷點續傳")
+        self.resume_mode_checkbox.setChecked(True)
+        self.resume_mode_checkbox.setToolTip("如果逐字稿已存在，則跳過轉錄步驟")
+        advanced_layout.addRow("續傳功能：", self.resume_mode_checkbox)
         
         # 提示詞修改
-        default_prompt = """# Role (角色設定)
-你是一位知識萃取專家與資深的課程助教。你擅長將雜亂的口語內容、逐字稿或長篇文章，轉化為結構嚴謹、邏輯清晰且具備高度實操價值的「專業學習講義」。
-
-# Task (任務)
-請閱讀我提供的內容，整理出一份完整的【深度學習講義】。
-
-# Content Requirements (內容要求 - 關鍵)
-為了避免內容過於空泛，請嚴格遵守以下原則：
-1.  **拒絕流水帳摘要**：不要只概括「講了什麼」，重點要放在「核心觀點」與「背後的邏輯」。
-2.  **保留「怎麼做」(How-To)**：如果文中有提到具體的步驟、方法論、流程或技巧，必須詳細列出，不能省略。
-3.  **提取案例與故事 (Case Studies)**：文若有提及具體的例子、故事或數據來佐證觀點，請務必簡要記錄，這對理解概念至關重要。
-4.  **對比與警示 (Nuance)**：特別留意文中提到的「常見錯誤」、「誤區」、「注意事項」或「正確vs錯誤」的對比，並將其標示出來。
-
-# Output Format (輸出格式)
-請使用繁體中文 (Traditional Chinese) 並採用 Markdown 格式：
-
-## [課程/文章標題]
-
-### 1. 核心觀念 (Core Concepts)
-* 提煉出最核心的底層邏輯或理論。
-
-### 2. 關鍵實操與方法 (Methodology & Actions)
-* 具體的執行步驟。
-* **重點技巧**（請使用粗體）。
-
-### 3. 案例分析與佐證 (Examples)
-* 講師提到的具體案例或故事，以及該案例想要傳達的重點。
-
-### 4. 常見誤區與注意事項 (Warnings & Pitfalls)
-* 紅線、錯誤示範或需要特別小心的細節。
-
-### 5. 總結與行動建議 (Takeaways)
-* 學員看完後馬上可以做的一件事。
-
----
-**請開始處理以下內容：**
-[在此貼上您的文本]"""
         advanced_layout.addRow(QLabel("自訂提示詞："))
         self.custom_prompt_text = QTextEdit()
-        self.custom_prompt_text.setPlainText(default_prompt)  # 顯示預設提示詞
+        self.custom_prompt_text.setPlainText(DEFAULT_SYSTEM_PROMPT)  # 顯示預設提示詞
         self.custom_prompt_text.setPlaceholderText("留空則使用預設提示詞")
         self.custom_prompt_text.setMaximumHeight(100)
         advanced_layout.addRow("", self.custom_prompt_text)
@@ -752,11 +390,39 @@ class MainWindow(QMainWindow):
             }
         """)
         left_layout.addWidget(self.process_button)
+
+        # 取消按鈕
+        self.cancel_button = QPushButton("取消處理")
+        self.cancel_button.clicked.connect(self.cancel_processing)
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setStyleSheet("""
+            QPushButton {
+                background-color: #f44336;
+                color: white;
+                font-size: 14px;
+                font-weight: bold;
+                padding: 10px;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #d32f2f;
+            }
+            QPushButton:disabled {
+                background-color: #cccccc;
+            }
+        """)
+        left_layout.addWidget(self.cancel_button)
         
         # 狀態標籤（替代進度條）
         self.status_label = QLabel("就緒")
         self.status_label.setStyleSheet("color: #666; padding: 5px;")
         left_layout.addWidget(self.status_label)
+
+        # 進度條
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        left_layout.addWidget(self.progress_bar)
         
         # 系統訊息輸出區域（放在左側下方）
         log_group = QGroupBox("系統訊息")
@@ -802,1192 +468,638 @@ class MainWindow(QMainWindow):
         self.save_pdf_button.setEnabled(False)
         output_buttons_layout.addWidget(self.save_pdf_button)
         
-        self.save_html_button = QPushButton("儲存為 HTML")
-        self.save_html_button.clicked.connect(self.save_as_html)
-        self.save_html_button.setEnabled(False)
-        output_buttons_layout.addWidget(self.save_html_button)
-        
-        output_buttons_layout.addStretch()
         right_layout.addLayout(output_buttons_layout)
         
-        # 輸出區域使用標籤頁
-        output_tabs = QTabWidget()
-        
-        # 講義標籤頁
-        handout_tab = QWidget()
-        handout_layout = QVBoxLayout()
+        # 輸出內容
         self.output_text = QTextEdit()
         self.output_text.setReadOnly(True)
+        right_layout.addWidget(self.output_text)
+        
+        # 逐字稿預覽（可摺疊或分頁）
+        output_tabs = QTabWidget()
+        
+        # 講義預覽
+        handout_tab = QWidget()
+        handout_layout = QVBoxLayout()
         handout_layout.addWidget(self.output_text)
         handout_tab.setLayout(handout_layout)
-        output_tabs.addTab(handout_tab, "生成的講義")
+        output_tabs.addTab(handout_tab, "講義內容")
         
-        # 逐字稿標籤頁
+        # 逐字稿預覽
         transcript_tab = QWidget()
         transcript_layout = QVBoxLayout()
-        transcript_buttons_layout = QHBoxLayout()
-        self.save_transcript_button = QPushButton("儲存逐字稿")
-        self.save_transcript_button.clicked.connect(self.save_transcript)
-        self.save_transcript_button.setEnabled(False)
-        transcript_buttons_layout.addWidget(self.save_transcript_button)
-        
-        self.copy_transcript_button = QPushButton("一鍵複製")
-        self.copy_transcript_button.clicked.connect(self.copy_transcript)
-        self.copy_transcript_button.setEnabled(False)
-        transcript_buttons_layout.addWidget(self.copy_transcript_button)
-        transcript_buttons_layout.addStretch()
-        transcript_layout.addLayout(transcript_buttons_layout)
         self.transcript_text = QTextEdit()
         self.transcript_text.setReadOnly(True)
         transcript_layout.addWidget(self.transcript_text)
-        transcript_tab.setLayout(transcript_layout)
-        output_tabs.addTab(transcript_tab, "逐字稿/字幕")
         
-        # 截圖標籤頁
+        # 逐字稿匯出按鈕
+        transcript_buttons_layout = QHBoxLayout()
+        self.export_transcript_btn = QPushButton("匯出為 TXT")
+        self.export_transcript_btn.clicked.connect(self.save_transcript_as_txt)
+        self.export_transcript_btn.setEnabled(False)
+        transcript_buttons_layout.addStretch()
+        transcript_buttons_layout.addWidget(self.export_transcript_btn)
+        transcript_layout.addLayout(transcript_buttons_layout)
+        
+        transcript_tab.setLayout(transcript_layout)
+        output_tabs.addTab(transcript_tab, "原始逐字稿")
+        
+        # 截圖預覽
         screenshot_tab = QWidget()
         screenshot_layout = QVBoxLayout()
         self.screenshot_list = QListWidget()
-        self.screenshot_list.setViewMode(QListWidget.IconMode)
-        self.screenshot_list.setResizeMode(QListWidget.Adjust)
         screenshot_layout.addWidget(self.screenshot_list)
         screenshot_tab.setLayout(screenshot_layout)
-        output_tabs.addTab(screenshot_tab, "截圖預覽")
+        output_tabs.addTab(screenshot_tab, "截圖列表")
         
         right_layout.addWidget(output_tabs)
         
-        # 將右側面板添加到主佈局（主佈局已在開頭設定為 QHBoxLayout）
-        # 設置左側面板寬度
-        left_panel.setMaximumWidth(600)
-        main_layout.addWidget(left_panel)
-        main_layout.addWidget(right_panel, stretch=1)
-    
-    def update_llm_models(self, provider: str):
-        """更新 LLM 模型選項"""
-        self.llm_model_combo.clear()
+        main_layout.addWidget(right_panel)
+
+    def load_settings(self):
+        """載入儲存的設定"""
+        # 載入 API 金鑰
+        self.gemini_key_input.setText(self.settings.value("gemini_api_key", ""))
+        self.claude_key_input.setText(self.settings.value("claude_api_key", ""))
+        self.openai_key_input.setText(self.settings.value("openai_api_key", ""))
+        self.local_api_base_input.setText(self.settings.value("local_api_base", "http://localhost:11434/v1"))
         
+        # 載入選擇的模型
+        self.llm_provider_combo.setCurrentText(self.settings.value("llm_provider", "Gemini"))
+        self.stt_method_combo.setCurrentText(self.settings.value("stt_method", "本地模型辨識 (Local Whisper)"))
+        
+        # 載入其他設定
+        self.enable_screenshots_checkbox.setChecked(self.settings.value("enable_screenshots", False, type=bool))
+        self.screenshot_interval_spin.setValue(self.settings.value("screenshot_interval", 60, type=int))
+        self.screenshot_save_dir_input.setText(self.settings.value("screenshot_save_dir", ""))
+        self.auto_save_dir_input.setText(self.settings.value("auto_save_dir", ""))
+        self.download_dir_input.setText(self.settings.value("download_dir", ""))
+        self.batch_save_format_combo.setCurrentText(self.settings.value("batch_save_format", "DOC (.docx)"))
+        self.save_transcript_batch_checkbox.setChecked(self.settings.value("save_transcript_batch", True, type=bool))
+        self.resume_mode_checkbox.setChecked(self.settings.value("resume_mode", True, type=bool))
+        
+        # 載入 Whisper 設定
+        self.whisper_model_combo.setCurrentText(self.settings.value("whisper_model", "base"))
+        self.whisper_device_combo.setCurrentText(self.settings.value("whisper_device", "自動偵測"))
+        self.whisper_language_combo.setCurrentText(self.settings.value("whisper_language", "繁體中文 + 英文 (zh,en)"))
+
+    def save_settings(self):
+        """儲存設定"""
+        self.settings.setValue("gemini_api_key", self.gemini_key_input.text())
+        self.settings.setValue("claude_api_key", self.claude_key_input.text())
+        self.settings.setValue("openai_api_key", self.openai_key_input.text())
+        self.settings.setValue("local_api_base", self.local_api_base_input.text())
+        
+        self.settings.setValue("llm_provider", self.llm_provider_combo.currentText())
+        self.settings.setValue("stt_method", self.stt_method_combo.currentText())
+        
+        self.settings.setValue("enable_screenshots", self.enable_screenshots_checkbox.isChecked())
+        self.settings.setValue("screenshot_interval", self.screenshot_interval_spin.value())
+        self.settings.setValue("screenshot_save_dir", self.screenshot_save_dir_input.text())
+        self.settings.setValue("screenshot_save_dir", self.screenshot_save_dir_input.text())
+        self.settings.setValue("auto_save_dir", self.auto_save_dir_input.text())
+        self.settings.setValue("download_dir", self.download_dir_input.text())
+        self.settings.setValue("batch_save_format", self.batch_save_format_combo.currentText())
+        self.settings.setValue("save_transcript_batch", self.save_transcript_batch_checkbox.isChecked())
+        self.settings.setValue("resume_mode", self.resume_mode_checkbox.isChecked())
+        
+        self.settings.setValue("whisper_model", self.whisper_model_combo.currentText())
+        self.settings.setValue("whisper_device", self.whisper_device_combo.currentText())
+        self.settings.setValue("whisper_language", self.whisper_language_combo.currentText())
+
+    def check_dependencies(self):
+        """檢查依賴項"""
+        # 檢查 FFmpeg
+        from utils import check_ffmpeg_available, check_ffprobe_available
+        
+        ffmpeg_ok, ffmpeg_err = check_ffmpeg_available()
+        if not ffmpeg_ok:
+            QMessageBox.warning(
+                self, 
+                "缺少 FFmpeg", 
+                "未檢測到 FFmpeg。請安裝 FFmpeg 並將其加入系統 PATH，否則無法處理音訊和影片。\n\n"
+                "Windows 用戶請下載 FFmpeg 並設定環境變數。"
+            )
+            self.log_message("警告: 未檢測到 FFmpeg")
+            
+        ffprobe_ok, ffprobe_err = check_ffprobe_available()
+        if not ffprobe_ok:
+            QMessageBox.warning(
+                self, 
+                "缺少 FFprobe", 
+                "未檢測到 FFprobe（通常隨 FFmpeg 一起提供）。\n"
+                "這會導致影片截圖功能無法正常運作。\n"
+                "請確保 ffprobe.exe 也在您的系統 PATH 中。"
+            )
+            self.log_message("警告: 未檢測到 FFprobe，截圖功能將失效")
+
+    def on_llm_provider_changed(self, text):
+        """當 LLM 提供者改變時"""
+        # 切換 API 金鑰輸入框
+        if text == "Gemini":
+            self.api_key_stack.setCurrentIndex(0)
+            self.update_llm_models("Gemini")
+        elif text == "Claude":
+            self.api_key_stack.setCurrentIndex(1)
+            self.update_llm_models("Claude")
+        elif text == "本地 LLM":
+            self.api_key_stack.setCurrentIndex(2)
+            self.update_llm_models("Local")
+            
+    def update_llm_models(self, provider):
+        """更新模型列表"""
+        self.llm_model_combo.clear()
         if provider == "Gemini":
             self.llm_model_combo.addItems([
-                "gemini-3-pro-preview",
+                "gemini-2.0-flash-thinking-exp-01-21",
+                "gemini-2.0-pro-exp-02-05",
                 "gemini-2.0-flash-exp",
                 "gemini-1.5-pro",
-                "gemini-1.5-flash",
-                "gemini-1.5-pro-latest",
-                "gemini-pro"
+                "gemini-1.5-flash"
             ])
         elif provider == "Claude":
             self.llm_model_combo.addItems([
                 "claude-3-7-sonnet-20250219",
                 "claude-3-5-sonnet-20241022",
                 "claude-3-opus-20240229",
-                "claude-3-sonnet-20240229",
                 "claude-3-haiku-20240307"
             ])
-        else:  # 本地 LLM
-            self.llm_model_combo.addItems([
-                "llama3.1",
-                "llama3",
-                "llama2",
-                "mistral",
-                "mixtral",
-                "codellama",
-                "phi3"
-            ])
-    
-    def on_llm_provider_changed(self, provider: str):
-        """當 LLM 提供者改變時"""
-        self.update_llm_models(provider)
-        
-        # 切換對應的 API 金鑰輸入
-        if provider == "Gemini":
-            self.api_key_stack.setCurrentIndex(0)
-        elif provider == "Claude":
-            self.api_key_stack.setCurrentIndex(1)
-        else:  # 本地 LLM
-            self.api_key_stack.setCurrentIndex(2)
-    
-    def on_stt_method_changed(self, method: str):
-        """當轉錄方式改變時"""
-        # 只有在選擇雲端 API 時才顯示 OpenAI 金鑰輸入
-        self.openai_key_widget.setVisible(method == "雲端 API 轉錄 (OpenAI)")
-        # 只有在選擇本地模型時才顯示 Whisper 模型選擇
-        self.whisper_model_widget.setVisible(method == "本地模型辨識 (Local Whisper)")
-    
-    def on_local_api_changed(self, text: str):
-        """當本地 API 位址改變時，自動偵測模型"""
-        # 如果選擇本地 LLM，自動嘗試偵測
-        if self.llm_provider_combo.currentText() == "本地 LLM":
-            # 延遲自動偵測，避免每次輸入都觸發
-            from PySide6.QtCore import QTimer
-            if not hasattr(self, '_auto_detect_timer'):
-                self._auto_detect_timer = QTimer()
-                self._auto_detect_timer.setSingleShot(True)
-                self._auto_detect_timer.timeout.connect(self.auto_detect_ollama_if_needed)
-            self._auto_detect_timer.stop()
-            self._auto_detect_timer.start(1000)  # 1秒後自動偵測
-    
-    def auto_detect_ollama_if_needed(self):
-        """自動偵測 Ollama（如果需要）"""
-        api_base = self.local_api_base_input.text().strip()
-        if api_base and ("localhost" in api_base or "127.0.0.1" in api_base or "ollama" in api_base.lower()):
-            # 自動嘗試偵測，但不顯示錯誤訊息
-            try:
-                import requests
-                if not api_base.startswith("http"):
-                    api_base = f"http://{api_base}"
-                ollama_base = api_base.replace("/v1", "").rstrip("/")
-                response = requests.get(f"{ollama_base}/api/tags", timeout=2)
-                if response.status_code == 200:
-                    data = response.json()
-                    models = [model["name"] for model in data.get("models", [])]
-                    if models:
-                        self.llm_model_combo.clear()
-                        common_models = ["llama3.1", "llama3", "llama2", "mistral", "mixtral", "phi3", "codellama"]
-                        sorted_models = []
-                        for cm in common_models:
-                            for m in models:
-                                if cm in m.lower() and m not in sorted_models:
-                                    sorted_models.append(m)
-                        for m in models:
-                            if m not in sorted_models:
-                                sorted_models.append(m)
-                        self.llm_model_combo.addItems(sorted_models)
-                        self.log_message(f"自動偵測到 {len(models)} 個 Ollama 模型")
-            except:
-                pass  # 靜默失敗，不顯示錯誤
-    
+        elif provider == "Local":
+            # 預設列表，實際會嘗試從 API 獲取
+            self.llm_model_combo.addItems(["llama2", "mistral", "gemma"])
+            # 嘗試自動偵測
+            self.detect_ollama_models()
+
+    def on_local_api_changed(self, text):
+        """當本地 API 位址改變時"""
+        # 可以添加即時驗證邏輯
+        pass
+
     def detect_ollama_models(self):
-        """自動偵測 Ollama 可用的模型"""
-        api_base = self.local_api_base_input.text().strip()
-        if not api_base:
-            api_base = "http://localhost:11434"
-        
-        # 確保 URL 格式正確
-        if not api_base.startswith("http"):
-            api_base = f"http://{api_base}"
-        if not api_base.endswith("/v1"):
-            api_base = api_base.rstrip("/")
-        
-        self.log_message("正在偵測 Ollama 模型...")
-        
+        """偵測 Ollama 模型"""
+        api_base = self.local_api_base_input.text()
         try:
             import requests
-            # 使用 Ollama 的 list API
-            ollama_base = api_base.replace("/v1", "")
-            response = requests.get(f"{ollama_base}/api/tags", timeout=5)
+            # 嘗試 Ollama API
+            tags_url = f"{api_base.replace('/v1', '')}/api/tags"
+            response = requests.get(tags_url, timeout=2)
+            if response.status_code == 200:
+                models = [model['name'] for model in response.json().get('models', [])]
+                if models:
+                    self.llm_model_combo.clear()
+                    self.llm_model_combo.addItems(models)
+                    self.log_message(f"已偵測到 {len(models)} 個本地模型")
+                    return
             
+            # 嘗試 OpenAI 相容格式
+            models_url = f"{api_base}/models"
+            response = requests.get(models_url, timeout=2)
             if response.status_code == 200:
                 data = response.json()
-                models = [model["name"] for model in data.get("models", [])]
-                
+                models = [model['id'] for model in data.get('data', [])]
                 if models:
-                    # 更新模型列表
                     self.llm_model_combo.clear()
-                    # 優先顯示常見的模型
-                    common_models = ["llama3.1", "llama3", "llama2", "mistral", "mixtral", "phi3", "codellama"]
-                    sorted_models = []
-                    for cm in common_models:
-                        for m in models:
-                            if cm in m.lower() and m not in sorted_models:
-                                sorted_models.append(m)
-                    # 添加其他模型
-                    for m in models:
-                        if m not in sorted_models:
-                            sorted_models.append(m)
-                    
-                    self.llm_model_combo.addItems(sorted_models)
-                    self.log_message(f"偵測到 {len(models)} 個模型：{', '.join(sorted_models[:5])}...")
-                    QMessageBox.information(
-                        self,
-                        "偵測成功",
-                        f"已偵測到 {len(models)} 個 Ollama 模型\n已更新模型列表"
-                    )
-                else:
-                    self.log_message("未偵測到任何模型")
-                    QMessageBox.warning(self, "偵測失敗", "未偵測到任何 Ollama 模型\n請確保 Ollama 已啟動並下載了模型")
-            else:
-                raise Exception(f"HTTP {response.status_code}")
-                
+                    self.llm_model_combo.addItems(models)
+                    self.log_message(f"已偵測到 {len(models)} 個本地模型")
+                    return
+            
+            self.log_message("未能自動偵測到模型，請確認服務已啟動")
+            
         except Exception as e:
-            self.log_message(f"偵測失敗: {str(e)}")
-            QMessageBox.warning(
-                self,
-                "偵測失敗",
-                f"無法連接到 Ollama API：{str(e)}\n\n"
-                "請確認：\n"
-                "1. Ollama 已啟動\n"
-                "2. API 位址正確（預設：http://localhost:11434/v1）\n"
-                "3. 已下載模型（使用 ollama pull <model_name>）"
-            )
-    
+            self.log_message(f"偵測模型失敗: {str(e)}")
+
+    def on_stt_method_changed(self, text):
+        """當 STT 方式改變時"""
+        if text == "本地模型辨識 (Local Whisper)":
+            self.whisper_model_widget.setVisible(True)
+            self.openai_key_widget.setVisible(False)
+        elif text == "雲端 API 轉錄 (OpenAI)":
+            self.whisper_model_widget.setVisible(False)
+            self.openai_key_widget.setVisible(True)
+        else:  # Gemini 原生多模態
+            self.whisper_model_widget.setVisible(False)
+            self.openai_key_widget.setVisible(False)
+
     def browse_local_file(self):
         """瀏覽本地檔案"""
         file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "選擇影片或音訊檔案",
-            "",
-            "媒體檔案 (*.mp4 *.avi *.mov *.mkv *.mp3 *.wav *.m4a *.flac);;所有檔案 (*.*)"
+            self, "選擇影片或音訊檔案", "", 
+            "影音檔案 (*.mp4 *.mp3 *.wav *.m4a *.mkv *.flv *.webm);;所有檔案 (*.*)"
         )
         if file_path:
             self.local_file_input.setText(file_path)
-            
-            # 本地檔案不檢查25MB限制，因為可以使用本地Whisper
-            # 只有在使用雲端API時才需要檢查
-            stt_method = self.stt_method_combo.currentText()
-            if stt_method == "雲端 API 轉錄 (OpenAI)":
-                size_mb = get_file_size_mb(file_path)
-                if size_mb > 25:
-                    QMessageBox.warning(
-                        self,
-                        "檔案大小警告",
-                        f"檔案大小為 {size_mb:.2f} MB，超過 25 MB。\n"
-                        "使用雲端 API 轉錄可能會失敗，建議使用本地 Whisper。"
-                    )
-    
+
     def browse_batch_files(self):
         """批次選擇檔案"""
         file_paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "批次選擇影片或音訊檔案",
-            "",
-            "媒體檔案 (*.mp4 *.avi *.mov *.mkv *.mp3 *.wav *.m4a *.flac);;所有檔案 (*.*)"
+            self, "選擇多個檔案", "", 
+            "影音檔案 (*.mp4 *.mp3 *.wav *.m4a *.mkv *.flv *.webm);;所有檔案 (*.*)"
         )
         if file_paths:
-            for file_path in file_paths:
-                # 檢查是否已存在
-                existing_items = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
-                if file_path not in existing_items:
-                    self.batch_list.addItem(file_path)
+            for path in file_paths:
+                # 檢查是否已在列表中
+                items = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
+                if path not in items:
+                    self.batch_list.addItem(path)
             
-            self.log_message(f"已添加 {len(file_paths)} 個檔案到批次處理列表")
-    
+            # 如果只有一個檔案且輸入框為空，也填入輸入框
+            if len(file_paths) == 1 and not self.local_file_input.text():
+                self.local_file_input.setText(file_paths[0])
+
     def clear_batch_list(self):
-        """清空批次處理列表"""
+        """清空批次列表"""
         self.batch_list.clear()
-        self.log_message("已清空批次處理列表")
-    
-    def check_dependencies(self):
-        """檢查依賴項"""
-        ffmpeg_available, error = check_ffmpeg_available()
-        if not ffmpeg_available:
-            self.log_message(f"警告: {error}")
-    
-    def log_message(self, message: str):
-        """記錄訊息到日誌"""
-        self.log_text.append(message)
-        # 自動滾動到底部
-        self.log_text.verticalScrollBar().setValue(
-            self.log_text.verticalScrollBar().maximum()
-        )
-    
-    def validate_inputs(self) -> Tuple[bool, str]:
-        """驗證輸入"""
-        # 檢查輸入來源
-        if self.input_tabs.currentIndex() == 0:  # YouTube
-            youtube_url = self.youtube_input.text().strip()
-            batch_count = self.batch_list.count()
-            
-            # 允許單個 URL 或批次處理
-            if not youtube_url and batch_count == 0:
-                return False, "請輸入 YouTube 網址或選擇批次處理檔案"
-            if youtube_url and not validate_youtube_url(youtube_url):
-                return False, "無效的 YouTube 網址"
-        else:  # 本地檔案
-            local_file = self.local_file_input.text().strip()
-            batch_count = self.batch_list.count()
-            
-            # 允許單個檔案或批次處理
-            if not local_file and batch_count == 0:
-                return False, "請選擇本地檔案或使用批次處理"
-            if local_file and not os.path.exists(local_file):
-                return False, "檔案不存在"
-            
-            # 驗證批次處理列表中的檔案
-            for i in range(batch_count):
-                file_path = self.batch_list.item(i).text()
-                if not os.path.exists(file_path):
-                    return False, f"批次處理列表中的檔案不存在: {file_path}"
-        
-        # 檢查 LLM 設定
-        llm_provider = self.llm_provider_combo.currentText()
-        if llm_provider == "Gemini":
-            if not self.gemini_key_input.text().strip():
-                return False, "請輸入 Gemini API 金鑰"
-        elif llm_provider == "Claude":
-            if not self.claude_key_input.text().strip():
-                return False, "請輸入 Claude API 金鑰"
-        else:  # 本地 LLM
-            api_base = self.local_api_base_input.text().strip()
-            if not api_base:
-                return False, "請輸入本地 LLM API 位址"
-        
-        # 檢查 STT 設定
-        stt_method = self.stt_method_combo.currentText()
-        if stt_method == "雲端 API 轉錄 (OpenAI)":
-            if not self.openai_key_input.text().strip():
-                return False, "使用 OpenAI STT 需要 API 金鑰"
-        
-        return True, ""
-    
-    def start_processing(self):
-        """開始處理"""
-        # 驗證輸入
-        is_valid, error_msg = self.validate_inputs()
-        if not is_valid:
-            QMessageBox.warning(self, "輸入錯誤", error_msg)
+
+    def browse_screenshot_directory(self):
+        """瀏覽截圖儲存目錄"""
+        dir_path = QFileDialog.getExistingDirectory(self, "選擇截圖儲存目錄")
+        if dir_path:
+            self.screenshot_save_dir_input.setText(dir_path)
+
+    def browse_save_directory(self):
+        """瀏覽自動儲存目錄"""
+        dir_path = QFileDialog.getExistingDirectory(self, "選擇自動儲存目錄")
+        if dir_path:
+            self.auto_save_dir_input.setText(dir_path)
+
+    def browse_download_directory(self):
+        """瀏覽下載目錄"""
+        dir_path = QFileDialog.getExistingDirectory(self, "選擇影片/音訊下載目錄")
+        if dir_path:
+            self.download_dir_input.setText(dir_path)
+
+    def add_youtube_to_batch(self):
+        """將 YouTube URL 加入批次列表 (支援播放清單擴展)"""
+        url = self.youtube_input.text().strip()
+        if not url:
             return
         
-        # 禁用按鈕
+        # 簡單驗證
+        if "youtube.com" not in url and "youtu.be" not in url:
+            QMessageBox.warning(self, "無效的網址", "請輸入有效的 YouTube 網址")
+            return
+            
+        # 檢查是否為播放清單 (list=)
+        if "list=" in url:
+            self.log_message(f"正在解析播放清單: {url} ...")
+            # 在背景執行緒中解析播放清單，避免卡住 UI
+            # 這裡簡單使用 processEvents 更新 UI，實際生產應使用 QThread
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                from utils import get_playlist_urls
+                urls = get_playlist_urls(url)
+                if urls:
+                    count = 0
+                    existing_items = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
+                    for video_url in urls:
+                        if video_url not in existing_items:
+                            self.batch_list.addItem(video_url)
+                            count += 1
+                    self.log_message(f"已從播放清單加入 {count} 個影片")
+                    self.youtube_input.clear()
+                else:
+                    self.log_message("無法從播放清單獲取影片，或清單為空")
+            except Exception as e:
+                 self.log_message(f"解析播放清單失敗: {str(e)}")
+            finally:
+                QApplication.restoreOverrideCursor()
+        else:
+             # 單個影片
+             items = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
+             if url not in items:
+                 self.batch_list.addItem(url)
+                 self.youtube_input.clear()
+                 self.log_message(f"已加入: {url}")
+
+
+    def log_message(self, message):
+        """記錄訊息到日誌視窗"""
+        self.log_text.append(message)
+        # 滾動到底部
+        scrollbar = self.log_text.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def update_status(self, status):
+        """更新狀態標籤"""
+        self.status_label.setText(status)
+
+    def update_progress(self, value):
+        """更新進度條"""
+        self.progress_bar.setValue(value)
+
+    def start_processing(self):
+        """開始處理流程"""
+        # 1. 驗證輸入
+        input_sources = []
+        is_youtube = False
+        
+        current_tab_index = self.input_tabs.currentIndex()
+        if current_tab_index == 0:  # YouTube
+            url = self.youtube_input.text().strip()
+            if not url:
+                QMessageBox.warning(self, "輸入錯誤", "請輸入 YouTube 網址")
+                return
+            if not validate_youtube_url(url):
+                QMessageBox.warning(self, "輸入錯誤", "無效的 YouTube 網址")
+                return
+            input_sources = [url]
+            is_youtube = True
+        else:  # 本地檔案
+            # 優先檢查批次列表
+            if self.batch_list.count() > 0:
+                input_sources = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
+            else:
+                file_path = self.local_file_input.text().strip()
+                if not file_path:
+                    QMessageBox.warning(self, "輸入錯誤", "請選擇本地檔案或加入批次列表")
+                    return
+                if not os.path.exists(file_path):
+                    QMessageBox.warning(self, "輸入錯誤", "檔案不存在")
+                    return
+                input_sources = [file_path]
+                self.current_source_path = file_path # 追蹤當前檔案
+        
+        # 2. 驗證設定
+        llm_provider = self.llm_provider_combo.currentText()
+        llm_model = self.llm_model_combo.currentText()
+        stt_method = self.stt_method_combo.currentText()
+        
+        # 驗證 API 金鑰
+        if llm_provider == "Gemini" and not self.gemini_key_input.text().strip():
+            QMessageBox.warning(self, "設定錯誤", "請輸入 Gemini API 金鑰")
+            return
+        elif llm_provider == "Claude" and not self.claude_key_input.text().strip():
+            QMessageBox.warning(self, "設定錯誤", "請輸入 Claude API 金鑰")
+            return
+        
+        if stt_method == "雲端 API 轉錄 (OpenAI)" and not self.openai_key_input.text().strip():
+            QMessageBox.warning(self, "設定錯誤", "請輸入 OpenAI API 金鑰")
+            return
+            
+        # 3. 初始化處理器
+        self.save_settings()  # 保存當前設定
+        
+        # 初始化 LLM Handler
+        self.llm_handler = LLMHandler(
+            gemini_api_key=self.gemini_key_input.text().strip(),
+            claude_api_key=self.claude_key_input.text().strip(),
+            local_api_base=self.local_api_base_input.text().strip(),
+            local_api_key="ollama"  # 本地通常不需要 key，或由使用者輸入
+        )
+        
+        # 初始化 STT Handler
+        self.stt_handler = STTHandler(
+            api_key=self.openai_key_input.text().strip()
+        )
+        
+        # 4. 啟動處理執行緒
         self.process_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
         self.save_md_button.setEnabled(False)
         self.save_doc_button.setEnabled(False)
         self.save_pdf_button.setEnabled(False)
-        self.save_html_button.setEnabled(False)
-        self.status_label.setText("就緒")
-        self.log_text.clear()
         self.output_text.clear()
+        self.transcript_text.clear()
+        self.screenshot_list.clear()
+        self.progress_bar.setValue(0)
         
-        # 獲取輸入（支援批次處理）
-        is_youtube = self.input_tabs.currentIndex() == 0
-        input_sources = []
+        # 獲取其他參數
+        whisper_lang_map = {
+            "自動偵測": None,
+            "繁體中文 (zh)": "zh",
+            "英文 (en)": "en",
+            "繁體中文 + 英文 (zh,en)": "zh"  # Whisper 主要語言設為中文
+        }
         
-        if is_youtube:
-            youtube_url = self.youtube_input.text().strip()
-            if youtube_url:
-                input_sources.append(youtube_url)
-        else:
-            local_file = self.local_file_input.text().strip()
-            if local_file:
-                input_sources.append(local_file)
+        whisper_device_map = {
+            "自動偵測": "cpu",  # 預設，會在執行緒中重新檢測
+            "CPU": "cpu",
+            "CUDA": "cuda"
+        }
         
-        # 添加批次處理列表中的檔案
-        batch_count = self.batch_list.count()
-        for i in range(batch_count):
-            file_path = self.batch_list.item(i).text()
-            if file_path not in input_sources:
-                input_sources.append(file_path)
-        
-        if not input_sources:
-            QMessageBox.warning(self, "輸入錯誤", "請選擇至少一個輸入來源")
-            self.process_button.setEnabled(True)
-            return
-        
-        # 記錄當前處理的來源（用於預設檔名）
-        if len(input_sources) == 1:
-            self.current_source_path = input_sources[0]
-        else:
-            self.current_source_path = None  # 批次處理時不設定單一來源
-        
-        # 初始化處理器
-        stt_method = self.stt_method_combo.currentText()
-        openai_key = self.openai_key_input.text().strip() if stt_method == "雲端 API 轉錄 (OpenAI)" else None
-        
-        self.stt_handler = STTHandler(api_key=openai_key)
-        
-        llm_provider = self.llm_provider_combo.currentText()
-        gemini_key = self.gemini_key_input.text().strip() if llm_provider == "Gemini" else None
-        claude_key = self.claude_key_input.text().strip() if llm_provider == "Claude" else None
-        local_api_base = self.local_api_base_input.text().strip() if llm_provider == "本地 LLM" else None
-        
-        self.llm_handler = LLMHandler(
-            gemini_api_key=gemini_key,
-            claude_api_key=claude_key,
-            local_api_base=local_api_base
-        )
-        
-        # 獲取截圖設定
-        enable_screenshots = self.enable_screenshots_checkbox.isChecked()
-        screenshot_interval = self.screenshot_interval_spin.value()
-        screenshot_save_dir = self.screenshot_save_dir_input.text().strip() or None
-        
-        # 獲取 Whisper 設定
-        whisper_model_size = self.whisper_model_combo.currentText() if stt_method == "本地模型辨識 (Local Whisper)" else "base"
-        
-        # 獲取 GPU 設備設定
-        device_text = self.whisper_device_combo.currentText()
-        if device_text == "自動偵測":
-            # 自動偵測 CUDA 是否可用
-            try:
-                import torch
-                whisper_device = "cuda" if torch.cuda.is_available() else "cpu"
-            except:
-                whisper_device = "cpu"
-        elif device_text == "CUDA":
-            whisper_device = "cuda"
-        else:
-            whisper_device = "cpu"
-        
-        # 獲取語言設定
-        language_text = self.whisper_language_combo.currentText()
-        whisper_language = None
-        if language_text == "繁體中文 (zh)":
-            whisper_language = "zh"
-        elif language_text == "英文 (en)":
-            whisper_language = "en"
-        elif language_text == "繁體中文 + 英文 (zh,en)":
-            # Whisper 不直接支援多語言，但可以設為 None 讓它自動偵測（通常能處理中英混合）
-            whisper_language = None  # 自動偵測，通常能處理中英混合
-        
-        # 獲取自訂提示詞
-        custom_prompt = self.custom_prompt_text.toPlainText().strip()
-        if not custom_prompt:
-            custom_prompt = None
-        
-        # 儲存設定
-        self.save_settings()
-        
-        # 創建並啟動處理執行緒
+        # 創建並啟動執行緒
         self.processing_thread = ProcessingThread(
-            self.video_handler,
-            self.stt_handler,
-            self.llm_handler,
-            input_sources,
-            is_youtube,
-            stt_method,
-            llm_provider,
-            self.llm_model_combo.currentText(),
-            enable_screenshots,
-            screenshot_interval,
-            screenshot_save_dir,
-            whisper_model_size,
-            whisper_device,
-            whisper_language,
-            custom_prompt
+            video_handler=self.video_handler,
+            stt_handler=self.stt_handler,
+            llm_handler=self.llm_handler,
+            input_sources=input_sources,
+            is_youtube=is_youtube,
+            stt_method=stt_method,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            enable_screenshots=self.enable_screenshots_checkbox.isChecked(),
+            screenshot_interval=self.screenshot_interval_spin.value(),
+            screenshot_save_dir=self.screenshot_save_dir_input.text().strip() or None,
+            download_dir=self.download_dir_input.text().strip() or None,
+            whisper_model_size=self.whisper_model_combo.currentText(),
+            whisper_device=whisper_device_map.get(self.whisper_device_combo.currentText(), "cpu"),
+            whisper_language=whisper_lang_map.get(self.whisper_language_combo.currentText()),
+            custom_prompt=self.custom_prompt_text.toPlainText(),
+            resume_mode=self.resume_mode_checkbox.isChecked()
         )
         
+        # 連接信號
         self.processing_thread.log_signal.connect(self.log_message)
         self.processing_thread.status_signal.connect(self.update_status)
-        self.processing_thread.batch_progress_signal.connect(self.on_batch_progress)
-        self.processing_thread.batch_finished_signal.connect(self.on_batch_item_finished)
+        self.processing_thread.progress_signal.connect(self.update_progress)
         self.processing_thread.finished_signal.connect(self.on_processing_finished)
-        self.processing_thread.screenshots_signal.connect(self.display_screenshots)
-        self.processing_thread.transcript_signal.connect(self.display_transcript)
-        self.processing_thread.llm_status_signal.connect(self.on_llm_status_update)
+        self.processing_thread.screenshots_signal.connect(self.on_screenshots_ready)
+        self.processing_thread.transcript_signal.connect(self.on_transcript_ready)
+        self.processing_thread.transcript_chunk_signal.connect(self.on_transcript_chunk)
+        self.processing_thread.batch_finished_signal.connect(self.on_batch_item_finished)
         
         self.processing_thread.start()
-    
-    def update_status(self, status: str):
-        """更新狀態標籤"""
-        self.status_label.setText(status)
-    
-    def on_batch_progress(self, current: int, total: int):
-        """批次處理進度回調"""
-        self.status_label.setText(f"批次處理進度: {current}/{total}")
-        self.log_message(f"批次處理進度: {current}/{total}")
-    
-    def on_batch_item_finished(self, source: str, result: str, transcript: str, success: bool):
-        """批次處理單個項目完成回調"""
-        if success:
-            self.log_message(f"✓ 完成: {source}")
-            # 如果啟用自動儲存，為每個項目單獨儲存（講義和逐字稿）
-            if self.auto_save_batch_checkbox.isChecked():
-                self.auto_save_single_item(source, result, transcript)
-        else:
-            self.log_message(f"✗ 失敗: {source} - {result}")
-    
-    def on_processing_finished(self, result: str, success: bool):
+
+    def cancel_processing(self):
+        """取消處理"""
+        if self.processing_thread and self.processing_thread.isRunning():
+            self.processing_thread.cancel()
+            self.cancel_button.setEnabled(False)
+            self.status_label.setText("正在取消...")
+
+    def on_processing_finished(self, result, success):
         """處理完成回調"""
         self.process_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
+        self.progress_bar.setValue(100 if success else 0)
         
         if success:
-            self.output_text.setPlainText(result)
+            self.output_text.setMarkdown(result)
             self.save_md_button.setEnabled(True)
             self.save_doc_button.setEnabled(True)
             self.save_pdf_button.setEnabled(True)
-            self.save_html_button.setEnabled(True)
-            
-            self.log_message("處理完成！")
-            
-            # 批次處理自動儲存（只儲存最終合併結果，單個項目已在 on_batch_item_finished 中儲存）
-            if self.auto_save_batch_checkbox.isChecked() and len(self.processing_thread.input_sources) > 1:
-                # 批次處理時，每個項目已經單獨儲存，這裡可以選擇是否儲存合併結果
-                pass  # 如果需要合併結果，可以取消註解下面這行
-                # self.auto_save_batch_results(result)
+            self.export_transcript_btn.setEnabled(True) # 啟用逐字稿匯出
+            self.update_status("處理完成！")
+            QMessageBox.information(self, "完成", "講義生成完成！")
         else:
-            QMessageBox.critical(self, "處理失敗", result)
-            self.log_message(f"錯誤: {result}")
-    
-    def display_screenshots(self, screenshot_paths: list):
-        """顯示截圖"""
+            self.update_status("處理失敗")
+            QMessageBox.critical(self, "錯誤", f"處理失敗：{result}")
+
+    def on_screenshots_ready(self, screenshot_paths):
+        """截圖完成回調"""
         self.screenshot_list.clear()
-        if not screenshot_paths:
-            return
+        for path in screenshot_paths:
+            item = QListWidgetItem(os.path.basename(path))
+            item.setData(Qt.UserRole, path)  # 儲存完整路徑
+            self.screenshot_list.addItem(item)
+
+    def on_transcript_ready(self, text):
+        """逐字稿完成回調"""
+        self.transcript_text.setText(text)
+
+    def on_transcript_chunk(self, text):
+        """逐字稿片段回調"""
+        self.transcript_text.setText(text)
+        # 滾動到底部
+        scrollbar = self.transcript_text.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def on_batch_item_finished(self, source, result, transcript, success):
+        """批次項目完成回調"""
+        # 更新當前處理的路徑，使後續手動儲存按鈕預設在此目錄
+        self.current_source_path = source
         
-        try:
-            from PySide6.QtGui import QPixmap
-            from PySide6.QtWidgets import QListWidgetItem
+        # 批次處理必定自動儲存 (不論 checkbox 狀態)
+        if success:
+            save_dir = self.auto_save_dir_input.text().strip()
+            if not save_dir:
+                # 如果未指定目錄，預設儲存在與影片相同的目錄
+                save_dir = os.path.dirname(source)
+                
+            ensure_directory(save_dir)
             
-            for img_path in screenshot_paths:
-                if os.path.exists(img_path):
-                    pixmap = QPixmap(img_path)
-                    if not pixmap.isNull():
-                        # 縮放圖片以適應列表
-                        scaled_pixmap = pixmap.scaled(200, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                        item = QListWidgetItem()
-                        item.setIcon(scaled_pixmap)
-                        item.setText(os.path.basename(img_path))
-                        item.setData(Qt.UserRole, img_path)  # 儲存完整路徑
-                        self.screenshot_list.addItem(item)
-        except Exception as e:
-            self.log_message(f"顯示截圖時發生錯誤: {str(e)}")
-    
-    def display_transcript(self, transcript: str):
-        """顯示逐字稿（完整）"""
-        self.transcript_text.setPlainText(transcript)
-        self.save_transcript_button.setEnabled(True)
-        self.copy_transcript_button.setEnabled(True)
-    
-    def append_transcript_chunk(self, full_text: str):
-        """追加逐字稿片段（流式顯示）"""
-        self.transcript_text.setPlainText(full_text)
-        self.save_transcript_button.setEnabled(True)
-        self.copy_transcript_button.setEnabled(True)
-        # 自動滾動到底部
-        cursor = self.transcript_text.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
-        self.transcript_text.setTextCursor(cursor)
-    
-    def copy_transcript(self):
-        """複製逐字稿到剪貼簿"""
-        content = self.transcript_text.toPlainText()
-        if not content:
-            QMessageBox.warning(self, "警告", "沒有逐字稿可複製")
-            return
-        
-        from PySide6.QtWidgets import QApplication
-        clipboard = QApplication.clipboard()
-        clipboard.setText(content)
-        QMessageBox.information(self, "成功", "逐字稿已複製到剪貼簿")
-    
-    def append_handout_chunk(self, chunk: str):
-        """追加講義片段（流式顯示）"""
-        current_text = self.output_text.toPlainText()
-        self.output_text.setPlainText(current_text + chunk)
-        # 自動滾動到底部
-        cursor = self.output_text.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
-        self.output_text.setTextCursor(cursor)
-    
-    def browse_screenshot_directory(self):
-        """瀏覽截圖儲存目錄"""
-        directory = QFileDialog.getExistingDirectory(
-            self,
-            "選擇截圖儲存目錄",
-            ""
-        )
-        if directory:
-            self.screenshot_save_dir_input.setText(directory)
-    
-    def load_settings(self):
-        """載入儲存的設定（如果沒有設定檔則使用預設值）"""
-        try:
-            # 載入 LLM 設定
-            llm_provider = self.settings.value("llm_provider", "Gemini")
-            if llm_provider and llm_provider in ["Gemini", "Claude", "本地 LLM"]:
-                index = self.llm_provider_combo.findText(llm_provider)
-                if index >= 0:
-                    self.llm_provider_combo.setCurrentIndex(index)
-            
-            llm_model = self.settings.value("llm_model", "")
-            if llm_model:
-                index = self.llm_model_combo.findText(llm_model)
-                if index >= 0:
-                    self.llm_model_combo.setCurrentIndex(index)
-            
-            # 載入 API 金鑰（加密儲存，這裡簡化處理）
-            gemini_key = self.settings.value("gemini_key", "")
-            if gemini_key:
-                self.gemini_key_input.setText(gemini_key)
-            
-            claude_key = self.settings.value("claude_key", "")
-            if claude_key:
-                self.claude_key_input.setText(claude_key)
-            
-            local_api_base = self.settings.value("local_api_base", "http://localhost:11434/v1")
-            if local_api_base:
-                self.local_api_base_input.setText(local_api_base)
-            
-            # 載入 STT 設定
-            stt_method = self.settings.value("stt_method", "本地模型辨識 (Local Whisper)")
-            if stt_method:
-                index = self.stt_method_combo.findText(stt_method)
-                if index >= 0:
-                    self.stt_method_combo.setCurrentIndex(index)
-            
-            whisper_model = self.settings.value("whisper_model", "base")
-            if whisper_model:
-                index = self.whisper_model_combo.findText(whisper_model)
-                if index >= 0:
-                    self.whisper_model_combo.setCurrentIndex(index)
-            
-            whisper_device = self.settings.value("whisper_device", "自動偵測")
-            if whisper_device:
-                index = self.whisper_device_combo.findText(whisper_device)
-                if index >= 0:
-                    self.whisper_device_combo.setCurrentIndex(index)
-            
-            whisper_language = self.settings.value("whisper_language", "繁體中文 + 英文 (zh,en)")
-            if whisper_language:
-                index = self.whisper_language_combo.findText(whisper_language)
-                if index >= 0:
-                    self.whisper_language_combo.setCurrentIndex(index)
-            
-            openai_key = self.settings.value("openai_key", "")
-            if openai_key:
-                self.openai_key_input.setText(openai_key)
-        except Exception as e:
-            # 如果載入設定失敗，使用預設值（不顯示錯誤，靜默處理）
-            pass
-    
-    def save_settings(self):
-        """儲存當前設定"""
-        try:
-            # 儲存 LLM 設定
-            self.settings.setValue("llm_provider", self.llm_provider_combo.currentText())
-            self.settings.setValue("llm_model", self.llm_model_combo.currentText())
-            self.settings.setValue("gemini_key", self.gemini_key_input.text())
-            self.settings.setValue("claude_key", self.claude_key_input.text())
-            self.settings.setValue("local_api_base", self.local_api_base_input.text())
-            
-            # 儲存 STT 設定
-            self.settings.setValue("stt_method", self.stt_method_combo.currentText())
-            self.settings.setValue("whisper_model", self.whisper_model_combo.currentText())
-            self.settings.setValue("whisper_device", self.whisper_device_combo.currentText())
-            self.settings.setValue("whisper_language", self.whisper_language_combo.currentText())
-            self.settings.setValue("openai_key", self.openai_key_input.text())
-            
-            self.settings.sync()  # 立即寫入
-        except Exception as e:
-            # 如果儲存失敗，靜默處理（不影響正常使用）
-            pass
-    
-    def save_transcript(self):
-        """儲存逐字稿"""
-        content = self.transcript_text.toPlainText()
-        if not content:
-            QMessageBox.warning(self, "警告", "沒有逐字稿可儲存")
-            return
-        
-        # 生成預設檔名
-        default_filename = self._get_default_filename("_transcript.txt")
-        
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "儲存逐字稿",
-            default_filename,
-            "文字檔案 (*.txt);;所有檔案 (*.*)"
-        )
-        
-        if file_path:
-            try:
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(content)
-                QMessageBox.information(self, "成功", "逐字稿已儲存")
-            except Exception as e:
-                QMessageBox.critical(self, "錯誤", f"儲存失敗: {str(e)}")
-    
-    def auto_save_batch_results(self, result: str):
-        """批次處理自動儲存結果"""
-        save_dir = self.auto_save_dir_input.text().strip()
-        if not save_dir or not os.path.exists(save_dir):
-            self.log_message("自動儲存目錄未設定或不存在，跳過自動儲存")
-            return
-        
-        try:
-            import time
-            timestamp = time.strftime("%Y%m%d_%H%M%S")
-            format_text = self.batch_save_format_combo.currentText()
-            
-            # 根據選擇的格式儲存
-            if "Markdown" in format_text:
-                file_path = os.path.join(save_dir, f"batch_result_{timestamp}.md")
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(result)
-                self.log_message(f"已自動儲存: {file_path}")
-            elif "DOC" in format_text:
-                file_path = os.path.join(save_dir, f"batch_result_{timestamp}.docx")
-                self._save_as_doc_internal(result, file_path)
-            elif "PDF" in format_text:
-                file_path = os.path.join(save_dir, f"batch_result_{timestamp}.pdf")
-                self._save_as_pdf_internal(result, file_path)
-            elif "HTML" in format_text:
-                file_path = os.path.join(save_dir, f"batch_result_{timestamp}.html")
-                self._save_as_html_internal(result, file_path)
-        except Exception as e:
-            self.log_message(f"自動儲存失敗: {str(e)}")
-    
-    def auto_save_single_item(self, source: str, result: str, transcript: str = ""):
-        """批次處理中單個項目的自動儲存（講義和逐字稿）"""
-        save_dir = self.auto_save_dir_input.text().strip()
-        if not save_dir or not os.path.exists(save_dir):
-            self.log_message("⚠ 自動儲存目錄未設定或不存在，跳過自動儲存")
-            return
-        
-        try:
-            from utils import sanitize_filename
-            from pathlib import Path
-            
-            # 從來源路徑提取檔名
-            if source.startswith("http"):
-                # YouTube URL，使用時間戳
-                import time
-                filename_base = f"youtube_{time.strftime('%Y%m%d_%H%M%S')}"
+            # 決定檔名
+            if "http" in source:
+                filename = sanitize_filename(source[-11:])
             else:
-                # 本地檔案，使用原始檔名
-                filename_base = Path(source).stem
-                filename_base = sanitize_filename(filename_base)
+                filename = sanitize_filename(Path(source).stem)
             
-            format_text = self.batch_save_format_combo.currentText()
+            format_ext = self.batch_save_format_combo.currentText().split('(')[1].replace(')', '')
+            save_path = os.path.normpath(os.path.join(save_dir, f"{filename}{format_ext}"))
             
-            # 儲存講義
             try:
-                if "Markdown" in format_text:
-                    file_path = os.path.join(save_dir, f"{filename_base}.md")
-                    with open(file_path, 'w', encoding='utf-8') as f:
+                # 確保目錄存在
+                if not os.path.exists(save_dir):
+                    os.makedirs(save_dir, exist_ok=True)
+                
+                if format_ext == ".md":
+                    with open(save_path, 'w', encoding='utf-8') as f:
                         f.write(result)
-                    self.log_message(f"✓ 已儲存講義: {file_path}")
-                elif "DOC" in format_text:
-                    file_path = os.path.join(save_dir, f"{filename_base}.docx")
-                    self._save_as_doc_internal(result, file_path)
-                    self.log_message(f"✓ 已儲存講義: {file_path}")
-                elif "PDF" in format_text:
-                    file_path = os.path.join(save_dir, f"{filename_base}.pdf")
-                    self._save_as_pdf_internal(result, file_path)
-                    self.log_message(f"✓ 已儲存講義: {file_path}")
-                elif "HTML" in format_text:
-                    file_path = os.path.join(save_dir, f"{filename_base}.html")
-                    self._save_as_html_internal(result, file_path)
-                    self.log_message(f"✓ 已儲存講義: {file_path}")
-            except Exception as e:
-                self.log_message(f"✗ 儲存講義失敗 ({source}): {str(e)}")
-            
-            # 儲存逐字稿（如果有）
-            if transcript and transcript.strip():
-                try:
-                    transcript_path = os.path.join(save_dir, f"{filename_base}_transcript.txt")
+                elif format_ext == ".docx":
+                    # 使用 DOCX 匯出邏輯
+                    self.perform_save_as_doc(save_path, result)
+                
+                self.log_message(f"已自動儲存講義: {save_path}")
+                
+                # 是否同時儲存逐字稿
+                if self.save_transcript_batch_checkbox.isChecked() and transcript:
+                    transcript_path = os.path.normpath(os.path.join(save_dir, f"{filename}.txt"))
                     with open(transcript_path, 'w', encoding='utf-8') as f:
                         f.write(transcript)
-                    self.log_message(f"✓ 已儲存逐字稿: {transcript_path}")
-                except Exception as e:
-                    self.log_message(f"✗ 儲存逐字稿失敗 ({source}): {str(e)}")
-        except Exception as e:
-            self.log_message(f"✗ 自動儲存失敗 ({source}): {str(e)}")
-    
-    def _get_default_filename(self, extension: str) -> str:
-        """生成預設檔名（基於當前處理的檔案）"""
-        if self.current_source_path:
-            from utils import sanitize_filename
-            from pathlib import Path
-            
-            if self.current_source_path.startswith("http"):
-                # YouTube URL，使用時間戳
-                import time
-                return f"youtube_{time.strftime('%Y%m%d_%H%M%S')}{extension}"
-            else:
-                # 本地檔案，使用原始檔名
-                filename_base = Path(self.current_source_path).stem
-                filename_base = sanitize_filename(filename_base)
-                return f"{filename_base}{extension}"
-        else:
-            # 沒有來源檔案，使用時間戳
-            import time
-            return f"handout_{time.strftime('%Y%m%d_%H%M%S')}{extension}"
-    
-    def save_as_markdown(self):
-        """儲存為 Markdown"""
-        content = self.output_text.toPlainText()
-        if not content:
-            QMessageBox.warning(self, "警告", "沒有內容可儲存")
-            return
-        
-        # 生成預設檔名
-        default_filename = self._get_default_filename(".md")
-        
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "儲存 Markdown 檔案",
-            default_filename,
-            "Markdown 檔案 (*.md);;所有檔案 (*.*)"
-        )
-        
-        if file_path:
-            try:
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(content)
-                QMessageBox.information(self, "成功", "檔案已儲存")
+                    self.log_message(f"已自動儲存逐字稿: {transcript_path}")
+                
             except Exception as e:
-                QMessageBox.critical(self, "錯誤", f"儲存失敗: {str(e)}")
-    
-    def browse_save_directory(self):
-        """瀏覽自動儲存目錄"""
-        directory = QFileDialog.getExistingDirectory(
-            self,
-            "選擇自動儲存目錄",
-            ""
-        )
-        if directory:
-            self.auto_save_dir_input.setText(directory)
-    
-    def on_llm_status_update(self, status: str):
-        """LLM 狀態更新回調"""
-        self.log_message(f"狀態: {status}")
-    
-    def save_as_doc(self):
-        """儲存為 DOC"""
-        content = self.output_text.toPlainText()
-        if not content:
-            QMessageBox.warning(self, "警告", "沒有內容可儲存")
-            return
+                self.log_message(f"自動儲存失敗: {str(e)}")
+                import traceback
+                self.log_message(traceback.format_exc())
+
+    def perform_save_as_doc(self, file_path, md_text):
+        """執行儲存為 Word 的實際邏輯 (改進版 Markdown 解析)"""
+        from docx import Document
+        from docx.shared import Pt, RGBColor, Inches
+        import re
         
-        # 生成預設檔名
-        default_filename = self._get_default_filename(".docx")
+        doc = Document()
         
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "儲存 DOC 檔案",
-            default_filename,
-            "Word 檔案 (*.docx);;所有檔案 (*.*)"
-        )
+        # 設定基礎樣式（可選）
+        style = doc.styles['Normal']
+        font = style.font
+        font.name = 'Microsoft JhengHei'  # 使用微軟正黑體
+        font.size = Pt(12)
         
-        if file_path:
-            try:
-                from docx import Document
-                from docx.shared import Inches
-                import re
-                
-                doc = Document()
-                
-                # 解析 Markdown 並轉換為 DOC
-                lines = content.split('\n')
-                for line in lines:
-                    line = line.strip()
-                    if not line:
-                        doc.add_paragraph()
-                        continue
-                    
-                    # 標題
-                    if line.startswith('# '):
-                        doc.add_heading(line[2:], level=1)
-                    elif line.startswith('## '):
-                        doc.add_heading(line[3:], level=2)
-                    elif line.startswith('### '):
-                        doc.add_heading(line[4:], level=3)
-                    # 列表
-                    elif line.startswith('- ') or line.startswith('* '):
-                        doc.add_paragraph(line[2:], style='List Bullet')
-                    elif re.match(r'^\d+\. ', line):
-                        doc.add_paragraph(re.sub(r'^\d+\. ', '', line), style='List Number')
-                    # 普通段落
-                    else:
-                        doc.add_paragraph(line)
-                
-                doc.save(file_path)
-                QMessageBox.information(self, "成功", "檔案已儲存")
-            except ImportError:
-                QMessageBox.critical(
-                    self,
-                    "錯誤",
-                    "需要安裝 python-docx 套件\n\n"
-                    "請執行：pip install python-docx"
-                )
-            except Exception as e:
-                QMessageBox.critical(self, "錯誤", f"儲存失敗: {str(e)}")
-    
-    def _save_as_doc_internal(self, content: str, file_path: str):
-        """內部 DOC 儲存方法（用於批次處理）"""
-        try:
-            from docx import Document
-            import re
-            
-            doc = Document()
-            lines = content.split('\n')
-            for line in lines:
-                line = line.strip()
-                if not line:
-                    doc.add_paragraph()
-                    continue
-                if line.startswith('# '):
-                    doc.add_heading(line[2:], level=1)
-                elif line.startswith('## '):
-                    doc.add_heading(line[3:], level=2)
-                elif line.startswith('### '):
-                    doc.add_heading(line[4:], level=3)
-                elif line.startswith('- ') or line.startswith('* '):
-                    doc.add_paragraph(line[2:], style='List Bullet')
-                elif re.match(r'^\d+\. ', line):
-                    doc.add_paragraph(re.sub(r'^\d+\. ', '', line), style='List Number')
+        def add_formatted_text(paragraph, text):
+            # 處理粗體 **text**
+            parts = re.split(r'(\*\*.*?\*\*)', text)
+            for part in parts:
+                if part.startswith('**') and part.endswith('**'):
+                    run = paragraph.add_run(part[2:-2])
+                    run.bold = True
                 else:
+                    paragraph.add_run(part)
+
+        lines = md_text.split('\n')
+        i = 0
+        while i < len(lines):
+            line = lines[i].strip()
+            
+            if not line:
+                i += 1
+                continue
+                
+            if line.startswith('# '):
+                doc.add_heading(line[2:].strip(), level=0)
+            elif line.startswith('## '):
+                doc.add_heading(line[3:].strip(), level=1)
+            elif line.startswith('### '):
+                doc.add_heading(line[4:].strip(), level=2)
+            elif line.startswith('#### '):
+                doc.add_heading(line[5:].strip(), level=3)
+            elif line.startswith('- ') or line.startswith('* '):
+                p = doc.add_paragraph(style='List Bullet')
+                add_formatted_text(p, line[2:].strip())
+            elif line.startswith('1. '): # 簡單的有序列表支援
+                 p = doc.add_paragraph(style='List Number')
+                 add_formatted_text(p, line[3:].strip())
+            elif line.startswith('> '): # 引用
+                p = doc.add_paragraph(style='Quote')
+                add_formatted_text(p, line[2:].strip())
+            elif line.startswith('![') and '](' in line: # 圖片
+                # 簡單提取圖片描述和路徑
+                try:
+                    match = re.match(r'!\[(.*?)\]\((.*?)\)', line)
+                    if match:
+                        img_path = match.group(2)
+                        if os.path.exists(img_path):
+                            doc.add_picture(img_path, width=Inches(6))
+                        else:
+                             doc.add_paragraph(f"[圖片: {match.group(1)} - 檔案不存在]")
+                except:
                     doc.add_paragraph(line)
+            else:
+                p = doc.add_paragraph()
+                add_formatted_text(p, line)
+            
+            i += 1
+        
+        try:
             doc.save(file_path)
-            self.log_message(f"已自動儲存 DOC: {file_path}")
         except Exception as e:
-            self.log_message(f"自動儲存 DOC 失敗: {str(e)}")
-    
-    def save_as_html(self):
-        """儲存為 HTML"""
-        content = self.output_text.toPlainText()
-        if not content:
-            QMessageBox.warning(self, "警告", "沒有內容可儲存")
-            return
-        
-        # 生成預設檔名
-        default_filename = self._get_default_filename(".html")
-        
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "儲存 HTML 檔案",
-            default_filename,
-            "HTML 檔案 (*.html);;所有檔案 (*.*)"
-        )
-        
-        if file_path:
-            try:
-                import markdown
-                
-                # 轉換 Markdown 為 HTML
-                html_content = markdown.markdown(content, extensions=['extra', 'codehilite'])
-                
-                # 添加 HTML 模板
-                full_html = f"""<!DOCTYPE html>
-<html lang="zh-TW">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>學習講義</title>
-    <style>
-        body {{
-            font-family: "Microsoft YaHei", "微軟雅黑", Arial, sans-serif;
-            max-width: 800px;
-            margin: 0 auto;
-            padding: 20px;
-            line-height: 1.6;
-        }}
-        h1, h2, h3 {{
-            color: #333;
-            margin-top: 1.5em;
-        }}
-        code {{
-            background-color: #f4f4f4;
-            padding: 2px 4px;
-            border-radius: 3px;
-        }}
-        pre {{
-            background-color: #f4f4f4;
-            padding: 10px;
-            border-radius: 5px;
-            overflow-x: auto;
-        }}
-        img {{
-            max-width: 100%;
-            height: auto;
-        }}
-    </style>
-</head>
-<body>
-{html_content}
-</body>
-</html>"""
-                
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(full_html)
-                QMessageBox.information(self, "成功", "檔案已儲存")
-            except ImportError:
-                QMessageBox.critical(
-                    self,
-                    "錯誤",
-                    "需要安裝 markdown 套件\n\n"
-                    "請執行：pip install markdown"
-                )
-            except Exception as e:
-                QMessageBox.critical(self, "錯誤", f"儲存失敗: {str(e)}")
-    
-    def _save_as_html_internal(self, content: str, file_path: str):
-        """內部 HTML 儲存方法（用於批次處理）"""
-        try:
-            import markdown
-            html_content = markdown.markdown(content, extensions=['extra', 'codehilite'])
-            full_html = f"""<!DOCTYPE html>
-<html lang="zh-TW">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>學習講義</title>
-    <style>
-        body {{
-            font-family: "Microsoft YaHei", "微軟雅黑", Arial, sans-serif;
-            max-width: 800px;
-            margin: 0 auto;
-            padding: 20px;
-            line-height: 1.6;
-        }}
-        h1, h2, h3 {{
-            color: #333;
-            margin-top: 1.5em;
-        }}
-        code {{
-            background-color: #f4f4f4;
-            padding: 2px 4px;
-            border-radius: 3px;
-        }}
-        pre {{
-            background-color: #f4f4f4;
-            padding: 10px;
-            border-radius: 5px;
-            overflow-x: auto;
-        }}
-        img {{
-            max-width: 100%;
-            height: auto;
-        }}
-    </style>
-</head>
-<body>
-{html_content}
-</body>
-</html>"""
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(full_html)
-            self.log_message(f"已自動儲存 HTML: {file_path}")
-        except Exception as e:
-            self.log_message(f"自動儲存 HTML 失敗: {str(e)}")
-    
-    def save_as_pdf(self):
-        """儲存為 PDF"""
-        content = self.output_text.toPlainText()
-        if not content:
-            QMessageBox.warning(self, "警告", "沒有內容可儲存")
-            return
-        
-        # 生成預設檔名
-        default_filename = self._get_default_filename(".pdf")
-        
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "儲存 PDF 檔案",
-            default_filename,
-            "PDF 檔案 (*.pdf);;所有檔案 (*.*)"
-        )
-        
-        if file_path:
-            try:
-                import markdown
-                from weasyprint import HTML, CSS
-                from io import StringIO
-                
-                # 轉換 Markdown 為 HTML
-                html_content = markdown.markdown(content, extensions=['extra', 'codehilite'])
-                
-                # 添加 HTML 模板
-                full_html = f"""<!DOCTYPE html>
-<html lang="zh-TW">
-<head>
-    <meta charset="UTF-8">
-    <style>
-        @page {{
-            size: A4;
-            margin: 2cm;
-        }}
-        body {{
-            font-family: "Microsoft YaHei", "微軟雅黑", Arial, sans-serif;
-            line-height: 1.6;
-        }}
-        h1, h2, h3 {{
-            color: #333;
-            margin-top: 1.5em;
-        }}
-        code {{
-            background-color: #f4f4f4;
-            padding: 2px 4px;
-        }}
-        pre {{
-            background-color: #f4f4f4;
-            padding: 10px;
-            page-break-inside: avoid;
-        }}
-        img {{
-            max-width: 100%;
-            height: auto;
-        }}
-    </style>
-</head>
-<body>
-{html_content}
-</body>
-</html>"""
-                
-                HTML(string=full_html).write_pdf(file_path)
-                QMessageBox.information(self, "成功", "PDF 檔案已儲存")
-            except ImportError as e:
-                QMessageBox.critical(
-                    self,
-                    "錯誤",
-                    f"需要安裝以下套件：\n\n"
-                    f"pip install markdown weasyprint\n\n"
-                    f"詳細錯誤：{str(e)}"
-                )
-            except Exception as e:
-                QMessageBox.critical(self, "錯誤", f"儲存失敗: {str(e)}")
-    
-    def _save_as_pdf_internal(self, content: str, file_path: str):
-        """內部 PDF 儲存方法（用於批次處理）"""
-        try:
-            import markdown
-            from weasyprint import HTML
-            html_content = markdown.markdown(content, extensions=['extra', 'codehilite'])
-            full_html = f"""<!DOCTYPE html>
-<html lang="zh-TW">
-<head>
-    <meta charset="UTF-8">
-    <style>
-        @page {{
-            size: A4;
-            margin: 2cm;
-        }}
-        body {{
-            font-family: "Microsoft YaHei", "微軟雅黑", Arial, sans-serif;
-            line-height: 1.6;
-        }}
-        h1, h2, h3 {{
-            color: #333;
-            margin-top: 1.5em;
-        }}
-        code {{
-            background-color: #f4f4f4;
-            padding: 2px 4px;
-        }}
-        pre {{
-            background-color: #f4f4f4;
-            padding: 10px;
-            page-break-inside: avoid;
-        }}
-        img {{
-            max-width: 100%;
-            height: auto;
-        }}
-    </style>
-</head>
-<body>
-{html_content}
-</body>
-</html>"""
-            HTML(string=full_html).write_pdf(file_path)
-            self.log_message(f"已自動儲存 PDF: {file_path}")
-        except Exception as e:
-            self.log_message(f"自動儲存 PDF 失敗: {str(e)}")
+            raise Exception(f"儲存 Word 檔案失敗: {str(e)}")
+
+    def ensure_directory(path):
+        """確保目錄存在"""
+        if not os.path.exists(path):
+            os.makedirs(path)
 
 
-def main():
-    """主函數"""
+if __name__ == "__main__":
+    # 禁用 huggingface_hub 的符號連結警告
+    os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+    
+    # 設置高 DPI 支援
+    os.environ["QT_FONT_DPI"] = "96"
+    
     app = QApplication(sys.argv)
     
     # 設定應用程式樣式
-    app.setStyle('Fusion')
+    app.setStyle("Fusion")
+    
+    # 全域字體設定 - 加大字體
+    font = QFont()
+    font.setPointSize(12)  # 設定為 12pt
+    app.setFont(font)
     
     window = MainWindow()
     window.show()
     
     sys.exit(app.exec())
-
-
-if __name__ == "__main__":
-    main()
-
