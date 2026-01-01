@@ -23,7 +23,8 @@ from logic.processing_thread import ProcessingThread
 from logic.prompts import DEFAULT_SYSTEM_PROMPT
 from utils import (
     validate_youtube_url, get_file_size_mb, parse_srt_content,
-    check_ffmpeg_available, format_duration, sanitize_filename
+    check_ffmpeg_available, format_duration, sanitize_filename,
+    ensure_directory
 )
 
 
@@ -611,7 +612,12 @@ class MainWindow(QMainWindow):
         self.llm_model_combo.clear()
         if provider == "Gemini":
             self.llm_model_combo.addItems([
-                "gemini-2.0-flash-thinking-exp-01-21",
+                "gemini-3-pro-preview",
+                "gemini-3-flash-preview",
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash-thinking-exp-1219",
                 "gemini-2.0-pro-exp-02-05",
                 "gemini-2.0-flash-exp",
                 "gemini-1.5-pro",
@@ -795,14 +801,29 @@ class MainWindow(QMainWindow):
         
         current_tab_index = self.input_tabs.currentIndex()
         if current_tab_index == 0:  # YouTube
-            url = self.youtube_input.text().strip()
-            if not url:
-                QMessageBox.warning(self, "輸入錯誤", "請輸入 YouTube 網址")
-                return
-            if not validate_youtube_url(url):
-                QMessageBox.warning(self, "輸入錯誤", "無效的 YouTube 網址")
-                return
-            input_sources = [url]
+            # 優先檢查批次列表
+            if self.batch_list.count() > 0:
+                batch_urls = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
+                # 驗證所有 URL
+                valid_urls = []
+                for url in batch_urls:
+                    if validate_youtube_url(url):
+                        valid_urls.append(url)
+                    else:
+                        self.log_message(f"警告: 無效的 YouTube 網址已跳過: {url}")
+                if not valid_urls:
+                    QMessageBox.warning(self, "輸入錯誤", "批次列表中沒有有效的 YouTube 網址")
+                    return
+                input_sources = valid_urls
+            else:
+                url = self.youtube_input.text().strip()
+                if not url:
+                    QMessageBox.warning(self, "輸入錯誤", "請輸入 YouTube 網址或加入批次列表")
+                    return
+                if not validate_youtube_url(url):
+                    QMessageBox.warning(self, "輸入錯誤", "無效的 YouTube 網址")
+                    return
+                input_sources = [url]
             is_youtube = True
         else:  # 本地檔案
             # 優先檢查批次列表
@@ -961,16 +982,22 @@ class MainWindow(QMainWindow):
         
         # 批次處理必定自動儲存 (不論 checkbox 狀態)
         if success:
+            # 決定儲存目錄
             save_dir = self.auto_save_dir_input.text().strip()
             if not save_dir:
-                # 如果未指定目錄，預設儲存在與影片相同的目錄
-                save_dir = os.path.dirname(source)
+                if "http" in source:
+                    # 如果是 URL，優先使用下載目錄，否則用 Downloads
+                    save_dir = self.download_dir_input.text().strip() or str(Path.home() / "Downloads")
+                else:
+                    # 如果是本地檔案，預設儲存在與影片相同的目錄
+                    save_dir = os.path.dirname(source)
                 
             ensure_directory(save_dir)
             
             # 決定檔名
             if "http" in source:
-                filename = sanitize_filename(source[-11:])
+                # 使用視頻標題生成檔名
+                filename = self.get_youtube_filename(source)
             else:
                 filename = sanitize_filename(Path(source).stem)
             
@@ -1035,6 +1062,82 @@ class MainWindow(QMainWindow):
             if not line:
                 i += 1
                 continue
+            
+            # 檢測 Markdown 表格（以 | 開頭或包含多個 |）
+            if line.startswith('|') or ('|' in line and line.count('|') >= 2):
+                # 檢查下一行是否為表格分隔符（包含 :--- 或 ---）
+                if i + 1 < len(lines):
+                    next_line = lines[i + 1].strip()
+                    # 檢查是否為分隔符行（包含多個 - 或 :---）
+                    is_separator = (next_line.startswith('|') and 
+                                   (':---' in next_line or '---' in next_line or 
+                                    re.match(r'^\|[\s\-:]+?\|', next_line)))
+                    
+                    if is_separator:
+                        # 這是一個表格，開始解析
+                        table_rows = []
+                        # 讀取表頭
+                        header_cells = [cell.strip() for cell in line.split('|')]
+                        # 移除首尾空元素（如果有的話）
+                        if header_cells and not header_cells[0]:
+                            header_cells = header_cells[1:]
+                        if header_cells and not header_cells[-1]:
+                            header_cells = header_cells[:-1]
+                        table_rows.append(header_cells)
+                        
+                        # 跳過分隔符行
+                        i += 2
+                        
+                        # 讀取表格數據行
+                        while i < len(lines):
+                            data_line = lines[i].strip()
+                            # 檢查是否為表格數據行
+                            if data_line.startswith('|') or ('|' in data_line and data_line.count('|') >= 2):
+                                # 檢查是否為分隔符行
+                                if not (':---' in data_line or re.match(r'^\|[\s\-:]+?\|', data_line)):
+                                    row_cells = [cell.strip() for cell in data_line.split('|')]
+                                    # 移除首尾空元素
+                                    if row_cells and not row_cells[0]:
+                                        row_cells = row_cells[1:]
+                                    if row_cells and not row_cells[-1]:
+                                        row_cells = row_cells[:-1]
+                                    
+                                    if row_cells and any(cell for cell in row_cells):  # 確保不是空行
+                                        table_rows.append(row_cells)
+                                    else:
+                                        break
+                                else:
+                                    break
+                            else:
+                                break
+                            i += 1
+                        
+                        # 創建 Word 表格
+                        if len(table_rows) > 0:
+                            # 確定列數（使用最大列數）
+                            num_cols = max(len(row) for row in table_rows) if table_rows else 0
+                            if num_cols > 0:
+                                table = doc.add_table(rows=len(table_rows), cols=num_cols)
+                                # 嘗試使用表格樣式，如果不存在則使用預設
+                                try:
+                                    table.style = 'Light Grid Accent 1'
+                                except:
+                                    pass  # 如果樣式不存在，使用預設樣式
+                                
+                                for row_idx, row_data in enumerate(table_rows):
+                                    for col_idx in range(num_cols):
+                                        cell = table.rows[row_idx].cells[col_idx]
+                                        # 清除預設段落
+                                        cell.paragraphs[0].clear()
+                                        if col_idx < len(row_data):
+                                            cell_text = row_data[col_idx]
+                                            # 處理粗體等格式
+                                            add_formatted_text(cell.paragraphs[0], cell_text)
+                                        else:
+                                            cell.paragraphs[0].add_run('')
+                                
+                                # 跳過已處理的行，繼續處理下一行
+                                continue
                 
             if line.startswith('# '):
                 doc.add_heading(line[2:].strip(), level=0)
@@ -1076,10 +1179,133 @@ class MainWindow(QMainWindow):
         except Exception as e:
             raise Exception(f"儲存 Word 檔案失敗: {str(e)}")
 
-    def ensure_directory(path):
-        """確保目錄存在"""
-        if not os.path.exists(path):
-            os.makedirs(path)
+    def get_youtube_filename(self, url: str) -> str:
+        """
+        獲取 YouTube 視頻的檔名（使用視頻標題）
+        
+        Args:
+            url: YouTube URL
+            
+        Returns:
+            格式化的檔名（不含擴展名）：yt講義-{標題}_{日期}
+        """
+        from datetime import datetime
+        try:
+            # 獲取視頻資訊
+            video_info = self.video_handler.get_video_info(url, is_youtube=True)
+            if video_info and video_info.get('title'):
+                title = video_info['title']
+            else:
+                # 如果獲取失敗，使用視頻ID作為後備
+                from logic.video_handler import extract_youtube_id
+                title = extract_youtube_id(url)
+            
+            # 清理標題（移除不合法字元）
+            clean_title = sanitize_filename(title)
+            
+            # 獲取當前日期（格式：YYYYMMDD）
+            date_str = datetime.now().strftime("%Y%m%d")
+            
+            # 組合檔名：yt講義-{標題}_{日期}
+            filename = f"yt講義-{clean_title}_{date_str}"
+            
+            # 確保檔名不會太長（Windows 限制約 255 字符）
+            if len(filename) > 200:  # 保留一些空間給擴展名
+                filename = filename[:200]
+            
+            return filename
+        except Exception as e:
+            # 如果出錯，使用視頻ID作為後備
+            from logic.video_handler import extract_youtube_id
+            from datetime import datetime
+            v_id = extract_youtube_id(url)
+            date_str = datetime.now().strftime("%Y%m%d")
+            return f"yt講義-{sanitize_filename(v_id)}_{date_str}"
+    
+    def get_default_save_path(self, extension, default_name="handout"):
+        """獲取預設的儲存路徑 (處理 URL 與本地檔案的不同)"""
+        source = self.current_source_path
+        
+        if not source:
+             return None
+             
+        if "http" in source:
+            # 優先使用下載目錄，否則用 Downloads
+            save_dir = self.download_dir_input.text().strip() or str(Path.home() / "Downloads")
+            # 使用視頻標題生成檔名
+            filename = self.get_youtube_filename(source)
+        else:
+            save_dir = os.path.dirname(source)
+            filename = sanitize_filename(Path(source).stem)
+            
+        return os.path.normpath(os.path.join(save_dir, f"{filename}{extension}"))
+
+    def save_as_markdown(self):
+        """儲存為 Markdown"""
+        if not self.output_text.toPlainText():
+            return
+
+        file_path = self.get_default_save_path(".md")
+        if not file_path:
+            file_path, _ = QFileDialog.getSaveFileName(self, "儲存講義", "handout.md", "Markdown Files (*.md)")
+        
+        if not file_path: return
+
+        try:
+            ensure_directory(os.path.dirname(file_path))
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(self.output_text.toPlainText())
+            self.log_message(f"講義已儲存至: {file_path}")
+            if not self.processing_thread or not self.processing_thread.isRunning():
+                QMessageBox.information(self, "成功", f"檔案已儲存：\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "錯誤", f"儲存失敗: {str(e)}")
+
+    def save_as_doc(self):
+        """儲存為 Word"""
+        if not self.output_text.toPlainText():
+            return
+
+        file_path = self.get_default_save_path(".docx")
+        if not file_path:
+             file_path, _ = QFileDialog.getSaveFileName(self, "儲存為 Word 講義", "handout.docx", "Word Files (*.docx)")
+        
+        if not file_path: return
+
+        try:
+            ensure_directory(os.path.dirname(file_path))
+            self.perform_save_as_doc(file_path, self.output_text.toPlainText())
+            self.log_message(f"Word 講義已儲存至: {file_path}")
+            if not self.processing_thread or not self.processing_thread.isRunning():
+                QMessageBox.information(self, "成功", f"Word 檔案已儲存：\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "錯誤", f"Word 匯出失敗: {str(e)}")
+
+    def save_transcript_as_txt(self):
+        """儲存逐字稿為 TXT"""
+        if not self.transcript_text.toPlainText():
+            QMessageBox.warning(self, "警告", "沒有逐字稿內容可供匯出")
+            return
+
+        file_path = self.get_default_save_path(".txt", "transcript")
+        if not file_path:
+            file_path, _ = QFileDialog.getSaveFileName(self, "匯出逐字稿", "transcript.txt", "Text Files (*.txt)")
+            
+        if not file_path: return
+
+        try:
+            ensure_directory(os.path.dirname(file_path))
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(self.transcript_text.toPlainText())
+            self.log_message(f"逐字稿已儲存至: {file_path}")
+            if not self.processing_thread or not self.processing_thread.isRunning():
+                QMessageBox.information(self, "成功", f"逐字稿已匯出：\n{file_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "錯誤", f"匯出失敗: {str(e)}")
+
+    def save_as_pdf(self):
+        """儲存為 PDF"""
+        QMessageBox.information(self, "提示", "PDF 匯出功能開發中，請先使用 Word 匯出後另存為 PDF")
 
 
 if __name__ == "__main__":

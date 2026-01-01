@@ -130,7 +130,7 @@ class ProcessingThread(QThread):
                 
                 if has_subtitles and transcript_text is None: # 如果已經有逐字稿就不需要下載字幕
                     self.log_signal.emit("發現字幕，正在下載...")
-                    srt_content = self.video_handler.download_youtube_subtitles(input_source)
+                    srt_content = self.video_handler.download_youtube_subtitles(input_source, output_dir=self.download_dir)
                     if srt_content:
                         transcript_text = parse_srt_content(srt_content)
                         self.log_signal.emit("字幕下載完成，已解析為文字")

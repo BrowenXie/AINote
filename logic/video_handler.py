@@ -13,6 +13,31 @@ import ffmpeg
 from utils import validate_youtube_url, get_file_size_mb, ensure_directory, sanitize_filename
 
 
+def extract_youtube_id(url: str) -> str:
+    """
+    從 YouTube URL 提取視頻 ID
+    
+    Args:
+        url: YouTube URL
+        
+    Returns:
+        視頻 ID
+    """
+    import re
+    # 支援多種 YouTube URL 格式
+    patterns = [
+        r'(?:v=|\/)([0-9A-Za-z_-]{11}).*',  # 標準格式
+        r'(?:embed\/)([0-9A-Za-z_-]{11})',  # embed 格式
+        r'(?:v\/)([0-9A-Za-z_-]{11})',  # v/ 格式
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, url)
+        if match:
+            return match.group(1)
+    # 如果都沒匹配到，嘗試取最後11個字符
+    return url[-11:] if len(url) >= 11 else url
+
+
 class VideoHandler:
     """處理影片和音訊的類別"""
     
@@ -26,41 +51,60 @@ class VideoHandler:
         self.temp_dir = temp_dir
         ensure_directory(temp_dir)
     
-    def download_youtube_subtitles(self, url: str) -> Optional[str]:
+    def download_youtube_subtitles(self, url: str, output_dir: Optional[str] = None) -> Optional[str]:
         """
         下載 YouTube 字幕（優先手動字幕，其次自動字幕）
         
         Args:
             url: YouTube 網址
+            output_dir: 輸出目錄（如果指定，會保存字幕文件；如果為 None，只返回內容）
             
         Returns:
             字幕文字內容，如果失敗則返回 None
         """
         try:
-            # 創建臨時目錄
-            with tempfile.TemporaryDirectory() as tmpdir:
-                ydl_opts = {
-                    'writesubtitles': True,
-                    'writeautomaticsub': True,  # 如果沒有手動字幕，使用自動字幕
-                    'subtitleslangs': ['zh-TW', 'zh', 'en', 'en-US', 'en-GB'],
-                    'subtitlesformat': 'srt',
-                    'skip_download': True,
-                    'outtmpl': os.path.join(tmpdir, 'subtitle.%(ext)s'),
-                    'quiet': True,
-                    'no_warnings': True,
-                }
+            video_id = extract_youtube_id(url)
+            
+            # 如果指定了輸出目錄，使用該目錄；否則使用臨時目錄
+            if output_dir:
+                ensure_directory(output_dir)
+                subtitle_path = os.path.join(output_dir, f"{sanitize_filename(video_id)}.srt")
+                use_temp = False
+            else:
+                tmpdir = tempfile.mkdtemp()
+                subtitle_path = os.path.join(tmpdir, f"{sanitize_filename(video_id)}.srt")
+                use_temp = True
+            
+            ydl_opts = {
+                'writesubtitles': True,
+                'writeautomaticsub': True,  # 如果沒有手動字幕，使用自動字幕
+                'subtitleslangs': ['zh-TW', 'zh', 'en', 'en-US', 'en-GB'],
+                'subtitlesformat': 'srt',
+                'skip_download': True,
+                'outtmpl': subtitle_path.replace('.srt', '.%(ext)s'),
+                'quiet': True,
+                'no_warnings': True,
+            }
+            
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
                 
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
+                # 尋找下載的字幕檔案
+                subtitle_files = list(Path(os.path.dirname(subtitle_path)).glob('*.srt'))
+                if subtitle_files:
+                    # 讀取第一個找到的字幕檔案
+                    subtitle_file = subtitle_files[0]
+                    with open(subtitle_file, 'r', encoding='utf-8') as f:
+                        content = f.read()
                     
-                    # 尋找下載的字幕檔案
-                    subtitle_files = list(Path(tmpdir).glob('*.srt'))
-                    if subtitle_files:
-                        # 讀取第一個找到的字幕檔案
-                        with open(subtitle_files[0], 'r', encoding='utf-8') as f:
-                            return f.read()
+                    # 如果指定了輸出目錄，將文件移動到正確位置（使用相同的文件名）
+                    if output_dir and subtitle_file.name != os.path.basename(subtitle_path):
+                        import shutil
+                        shutil.move(str(subtitle_file), subtitle_path)
                     
-                    return None
+                    return content
+                
+                return None
         except Exception as e:
             print(f"下載字幕失敗: {str(e)}")
             return None
@@ -106,7 +150,8 @@ class VideoHandler:
         try:
             target_dir = output_dir if output_dir else self.temp_dir
             if output_dir: ensure_directory(output_dir)
-            output_path = os.path.join(target_dir, f"audio_{sanitize_filename(url[-11:])}.{output_format}")
+            video_id = extract_youtube_id(url)
+            output_path = os.path.join(target_dir, f"{sanitize_filename(video_id)}.{output_format}")
             
             ydl_opts = {
                 'format': 'bestaudio/best',
@@ -231,7 +276,8 @@ class VideoHandler:
             target_dir = output_dir if output_dir else self.temp_dir
             if output_dir: ensure_directory(output_dir)
             
-            output_path = os.path.join(target_dir, f"video_{sanitize_filename(url[-11:])}.{output_format}")
+            video_id = extract_youtube_id(url)
+            output_path = os.path.join(target_dir, f"{sanitize_filename(video_id)}.{output_format}")
             
             ydl_opts = {
                 'format': 'best[height<=720]',  # 下載較低解析度以節省空間和時間

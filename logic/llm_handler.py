@@ -11,7 +11,7 @@ from typing import Optional, Tuple, List, Dict
 import google.genai as genai
 from anthropic import Anthropic
 from openai import OpenAI
-from logic.prompts import DEFAULT_SYSTEM_PROMPT
+from logic.prompts import DEFAULT_SYSTEM_PROMPT, SIMPLE_CLOUD_PROMPT
 
 
 class LLMHandler:
@@ -67,8 +67,8 @@ class LLMHandler:
             if not self.gemini_client:
                 return None, "未提供 Gemini API 金鑰或客戶端初始化失敗"
             
-            # 使用自訂提示詞（如果提供），否則使用預設
-            system_prompt = custom_system_prompt if custom_system_prompt else DEFAULT_SYSTEM_PROMPT
+            # 使用自訂提示詞（如果提供），否則使用簡化提示詞（適合短影片，不分章節）
+            system_prompt = custom_system_prompt if custom_system_prompt else SIMPLE_CLOUD_PROMPT
             
             prompt = f"{system_prompt}\n\n內容：\n{text}"
             
@@ -193,8 +193,8 @@ class LLMHandler:
             if not self.gemini_client:
                 return None, "未提供 Gemini API 金鑰或客戶端初始化失敗"
             
-            # 使用自訂提示詞（如果提供），否則使用預設
-            system_prompt = custom_system_prompt if custom_system_prompt else DEFAULT_SYSTEM_PROMPT
+            # 使用自訂提示詞（如果提供），否則使用簡化提示詞（適合短影片，不分章節）
+            system_prompt = custom_system_prompt if custom_system_prompt else SIMPLE_CLOUD_PROMPT
             
             prompt = "請分析以下音訊內容並生成學習講義："
             
@@ -399,11 +399,8 @@ class LLMHandler:
             
             client = Anthropic(api_key=self.claude_api_key)
             
-            system_prompt = custom_system_prompt if custom_system_prompt else (
-                "你是一位專業的教學助理。請閱讀以下內容，並將其整理成一份完整的學習講義，"
-                "使用繁體中文（繁體中文）撰寫。請使用 Markdown 格式，包括標題、摘要、"
-                "重點（項目符號）和結論。"
-            )
+            # 使用自訂提示詞（如果提供），否則使用簡化提示詞（適合短影片，不分章節）
+            system_prompt = custom_system_prompt if custom_system_prompt else SIMPLE_CLOUD_PROMPT
             
             # 構建消息內容
             content_parts = [{"type": "text", "text": f"請分析以下內容並生成學習講義：\n\n{text}"}]
@@ -482,8 +479,8 @@ class LLMHandler:
                 base_url=self.local_api_base
             )
             
-            # 使用自訂提示詞（如果提供），否則使用預設
-            system_prompt = custom_system_prompt if custom_system_prompt else DEFAULT_SYSTEM_PROMPT
+            # 使用自訂提示詞（如果提供），否則使用簡化提示詞（適合短影片，不分章節）
+            system_prompt = custom_system_prompt if custom_system_prompt else SIMPLE_CLOUD_PROMPT
             
             response = client.chat.completions.create(
                 model=model,
