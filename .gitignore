@@ -52,3 +52,8 @@ config.ini
 .DS_Store
 Thumbs.db
 
+# FFmpeg 可執行檔案（通常不應提交到 Git）
+ffmpeg.exe
+ffplay.exe
+ffprobe.exe
+
