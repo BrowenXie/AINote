@@ -11,10 +11,12 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTabWidget, QLineEdit, QPushButton, QTextEdit, QLabel, QComboBox,
     QFileDialog, QMessageBox, QProgressBar, QGroupBox, QFormLayout,
-    QCheckBox, QListWidget, QListWidgetItem, QStackedWidget, QSpinBox
+    QCheckBox, QListWidget, QListWidgetItem, QStackedWidget, QSpinBox,
+    QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QSizePolicy, QScrollArea
 )
-from PySide6.QtCore import Qt, Signal, QThread, QSettings
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, Signal, QThread, QSettings, QTimer, QMimeData
+from PySide6.QtGui import QFont, QClipboard
 
 from logic.video_handler import VideoHandler
 from logic.stt_handler import STTHandler
@@ -34,7 +36,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Video2Handout - 影音轉講義助手")
-        self.setGeometry(100, 100, 1400, 900)  # 增大視窗以容納左右佈局
+        self.setGeometry(100, 100, 1800, 1100)  # 增大視窗以容納左右佈局
         
         # 初始化處理器
         self.video_handler = VideoHandler()
@@ -42,6 +44,15 @@ class MainWindow(QMainWindow):
         self.llm_handler = None
         self.processing_thread = None
         self.current_source_path = None  # 追蹤當前處理的檔案路徑
+        
+        # YouTube 批次列表數據
+        self.youtube_batch_data = []  # 儲存 {url, title, status} 的列表
+        
+        # 剪貼簿監視
+        self.clipboard = QApplication.clipboard()
+        self.clipboard_timer = QTimer()
+        self.clipboard_timer.timeout.connect(self.check_clipboard)
+        self.last_clipboard_text = ""
         
         # 設定儲存
         self.settings = QSettings("Video2Handout", "Settings")
@@ -66,6 +77,7 @@ class MainWindow(QMainWindow):
         # 左側面板 - 設定區域
         left_panel = QWidget()
         left_layout = QVBoxLayout()
+        left_layout.setSpacing(8)  # 減少組件間距
         left_panel.setLayout(left_layout)
         
         # 標題
@@ -86,15 +98,98 @@ class MainWindow(QMainWindow):
         # YouTube 標籤頁
         youtube_tab = QWidget()
         youtube_layout = QVBoxLayout()
-        youtube_layout.addWidget(QLabel("YouTube 網址："))
+        
+        # 輸入區域
+        youtube_input_group = QGroupBox("網址輸入")
+        youtube_input_layout = QVBoxLayout()
+        
+        # 網址輸入框和按鈕
+        input_row = QHBoxLayout()
         self.youtube_input = QLineEdit()
-        self.youtube_input.setPlaceholderText("請輸入 YouTube 影片網址 (支援播放清單)...")
-        youtube_input_layout = QHBoxLayout()
-        youtube_input_layout.addWidget(self.youtube_input)
-        self.add_youtube_batch_btn = QPushButton("加入批次列表")
+        self.youtube_input.setPlaceholderText("請輸入或貼上 YouTube 影片網址 (支援播放清單)...")
+        self.youtube_input.returnPressed.connect(self.add_youtube_to_batch)  # 按 Enter 加入
+        input_row.addWidget(self.youtube_input)
+        
+        self.add_youtube_batch_btn = QPushButton("加入")
         self.add_youtube_batch_btn.clicked.connect(self.add_youtube_to_batch)
-        youtube_input_layout.addWidget(self.add_youtube_batch_btn)
-        youtube_layout.addLayout(youtube_input_layout)
+        input_row.addWidget(self.add_youtube_batch_btn)
+        youtube_input_layout.addLayout(input_row)
+        
+        # 剪貼簿監視選項
+        clipboard_row = QHBoxLayout()
+        self.clipboard_monitor_checkbox = QCheckBox("自動監視剪貼簿")
+        self.clipboard_monitor_checkbox.setToolTip("當剪貼簿中有 YouTube 網址時自動加入批次列表")
+        self.clipboard_monitor_checkbox.toggled.connect(self.toggle_clipboard_monitor)
+        clipboard_row.addWidget(self.clipboard_monitor_checkbox)
+        clipboard_row.addStretch()
+        self.paste_from_clipboard_btn = QPushButton("從剪貼簿貼上")
+        self.paste_from_clipboard_btn.clicked.connect(self.paste_from_clipboard)
+        clipboard_row.addWidget(self.paste_from_clipboard_btn)
+        youtube_input_layout.addLayout(clipboard_row)
+        
+        youtube_input_group.setLayout(youtube_input_layout)
+        youtube_layout.addWidget(youtube_input_group)
+        
+        # 批次列表區域
+        batch_group = QGroupBox("批次列表")
+        batch_layout = QVBoxLayout()
+        
+        # 篩選和操作按鈕
+        batch_controls = QHBoxLayout()
+        self.youtube_filter_input = QLineEdit()
+        self.youtube_filter_input.setPlaceholderText("搜尋影片標題或網址...")
+        self.youtube_filter_input.textChanged.connect(self.filter_youtube_list)
+        batch_controls.addWidget(QLabel("篩選："))
+        batch_controls.addWidget(self.youtube_filter_input)
+        batch_controls.addStretch()
+        self.refresh_titles_btn = QPushButton("重新載入標題")
+        self.refresh_titles_btn.clicked.connect(self.refresh_youtube_titles)
+        batch_controls.addWidget(self.refresh_titles_btn)
+        batch_layout.addLayout(batch_controls)
+        
+        # 使用表格顯示批次列表（顯示標題和網址）
+        self.youtube_batch_table = QTableWidget()
+        self.youtube_batch_table.setColumnCount(3)
+        self.youtube_batch_table.setHorizontalHeaderLabels(["標題", "網址", "操作"])
+        self.youtube_batch_table.horizontalHeader().setStretchLastSection(False)
+        self.youtube_batch_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)  # 標題列自動拉伸
+        self.youtube_batch_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)  # 網址列自動拉伸
+        self.youtube_batch_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Fixed)  # 操作列固定寬度
+        self.youtube_batch_table.setColumnWidth(2, 100)
+        self.youtube_batch_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.youtube_batch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        # 增大表格高度，使用最小高度而不是最大高度，讓它可以擴展
+        self.youtube_batch_table.setMinimumHeight(450)
+        self.youtube_batch_table.setMaximumHeight(800)  # 設置最大高度，但允許更大
+        # 設置表格字體大小
+        table_font = QFont()
+        table_font.setPointSize(10)
+        self.youtube_batch_table.setFont(table_font)
+        # 設置行高，讓內容更易讀
+        self.youtube_batch_table.verticalHeader().setDefaultSectionSize(35)
+        # 設置表頭字體
+        header_font = QFont()
+        header_font.setPointSize(11)
+        header_font.setBold(True)
+        self.youtube_batch_table.horizontalHeader().setFont(header_font)
+        batch_layout.addWidget(self.youtube_batch_table)
+        
+        # 批次列表操作按鈕
+        batch_buttons = QHBoxLayout()
+        self.remove_selected_youtube_btn = QPushButton("移除選中")
+        self.remove_selected_youtube_btn.clicked.connect(self.remove_selected_youtube)
+        batch_buttons.addWidget(self.remove_selected_youtube_btn)
+        self.clear_youtube_batch_btn = QPushButton("清空列表")
+        self.clear_youtube_batch_btn.clicked.connect(self.clear_youtube_batch)
+        batch_buttons.addWidget(self.clear_youtube_batch_btn)
+        batch_buttons.addStretch()
+        self.youtube_count_label = QLabel("共 0 個影片")
+        batch_buttons.addWidget(self.youtube_count_label)
+        batch_layout.addLayout(batch_buttons)
+        
+        batch_group.setLayout(batch_layout)
+        youtube_layout.addWidget(batch_group)
+        
         youtube_tab.setLayout(youtube_layout)
         self.input_tabs.addTab(youtube_tab, "YouTube 網址")
         
@@ -117,7 +212,8 @@ class MainWindow(QMainWindow):
         # 批次處理列表
         local_layout.addWidget(QLabel("批次處理列表："))
         self.batch_list = QListWidget()
-        self.batch_list.setMaximumHeight(100)
+        self.batch_list.setMinimumHeight(150)
+        self.batch_list.setMaximumHeight(300)
         local_layout.addWidget(self.batch_list)
         
         batch_buttons_layout = QHBoxLayout()
@@ -134,7 +230,7 @@ class MainWindow(QMainWindow):
         input_group.setLayout(input_layout)
         left_layout.addWidget(input_group)
         
-        # 設定區域 - 使用標籤頁組織
+        # 設定區域
         settings_group = QGroupBox("設定")
         settings_layout = QVBoxLayout()
         
@@ -327,10 +423,11 @@ class MainWindow(QMainWindow):
         self.batch_save_format_combo.setCurrentText("Markdown (.md)")
         advanced_layout.addRow("儲存格式：", self.batch_save_format_combo)
 
-        # 影片/音訊下載目錄 (新增)
+        # 影片/音訊下載目錄 (新增) - 簡化顯示
         self.download_dir_input = QLineEdit()
         self.download_dir_input.setPlaceholderText("留空則下載到系統暫存區...")
         download_dir_layout = QHBoxLayout()
+        download_dir_layout.setContentsMargins(0, 0, 0, 0)
         download_dir_layout.addWidget(self.download_dir_input)
         self.browse_download_dir_button = QPushButton("瀏覽...")
         self.browse_download_dir_button.clicked.connect(self.browse_download_directory)
@@ -342,6 +439,7 @@ class MainWindow(QMainWindow):
         self.auto_save_dir_input = QLineEdit()
         self.auto_save_dir_input.setPlaceholderText("選擇自動儲存目錄...")
         auto_save_layout = QHBoxLayout()
+        auto_save_layout.setContentsMargins(0, 0, 0, 0)
         auto_save_layout.addWidget(self.auto_save_dir_input)
         self.browse_save_dir_button = QPushButton("瀏覽...")
         self.browse_save_dir_button.clicked.connect(self.browse_save_directory)
@@ -356,13 +454,19 @@ class MainWindow(QMainWindow):
         self.resume_mode_checkbox.setToolTip("如果逐字稿已存在，則跳過轉錄步驟")
         advanced_layout.addRow("續傳功能：", self.resume_mode_checkbox)
         
-        # 提示詞修改
-        advanced_layout.addRow(QLabel("自訂提示詞："))
+        # 提示詞修改 - 使用可折疊的子組
+        prompt_group = QGroupBox("自訂提示詞（可選）")
+        prompt_group.setCheckable(True)
+        prompt_group.setChecked(False)  # 預設折疊
+        prompt_layout = QVBoxLayout()
         self.custom_prompt_text = QTextEdit()
         self.custom_prompt_text.setPlainText(DEFAULT_SYSTEM_PROMPT)  # 顯示預設提示詞
         self.custom_prompt_text.setPlaceholderText("留空則使用預設提示詞")
-        self.custom_prompt_text.setMaximumHeight(100)
-        advanced_layout.addRow("", self.custom_prompt_text)
+        self.custom_prompt_text.setMinimumHeight(100)
+        self.custom_prompt_text.setMaximumHeight(150)
+        prompt_layout.addWidget(self.custom_prompt_text)
+        prompt_group.setLayout(prompt_layout)
+        advanced_layout.addRow("", prompt_group)
         
         advanced_tab.setLayout(advanced_layout)
         settings_tabs.addTab(advanced_tab, "進階設定")
@@ -425,18 +529,9 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         left_layout.addWidget(self.progress_bar)
         
-        # 系統訊息輸出區域（放在左側下方）
-        log_group = QGroupBox("系統訊息")
-        log_layout = QVBoxLayout()
-        self.log_text = QTextEdit()
-        self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(200)
-        log_layout.addWidget(self.log_text)
-        log_group.setLayout(log_layout)
-        left_layout.addWidget(log_group)
-        
-        # 設置左側面板寬度
-        left_panel.setMaximumWidth(600)
+        # 設置左側面板寬度（增大以容納更大的批次列表）
+        left_panel.setMinimumWidth(750)
+        left_panel.setMaximumWidth(900)
         main_layout.addWidget(left_panel)
         
         # 右側面板 - 輸出區域
@@ -514,6 +609,21 @@ class MainWindow(QMainWindow):
         output_tabs.addTab(screenshot_tab, "截圖列表")
         
         right_layout.addWidget(output_tabs)
+        
+        # 系統訊息輸出區域（放在右側下方）
+        log_group = QGroupBox("系統訊息")
+        log_layout = QVBoxLayout()
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setMinimumHeight(150)
+        self.log_text.setMaximumHeight(300)
+        # 設置日誌區域的大小策略，優先保持可見
+        self.log_text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        log_layout.addWidget(self.log_text)
+        log_group.setLayout(log_layout)
+        # 日誌區域始終可見
+        log_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.MinimumExpanding)
+        right_layout.addWidget(log_group)
         
         main_layout.addWidget(right_panel)
 
@@ -734,35 +844,42 @@ class MainWindow(QMainWindow):
         if dir_path:
             self.download_dir_input.setText(dir_path)
 
-    def add_youtube_to_batch(self):
+    def add_youtube_to_batch(self, url: Optional[str] = None):
         """將 YouTube URL 加入批次列表 (支援播放清單擴展)"""
-        url = self.youtube_input.text().strip()
+        if url is None:
+            url = self.youtube_input.text().strip()
+        
         if not url:
             return
         
-        # 簡單驗證
-        if "youtube.com" not in url and "youtu.be" not in url:
+        # 驗證 URL
+        if not validate_youtube_url(url):
             QMessageBox.warning(self, "無效的網址", "請輸入有效的 YouTube 網址")
+            return
+        
+        # 檢查是否已存在
+        existing_urls = [item['url'] for item in self.youtube_batch_data]
+        if url in existing_urls:
+            QMessageBox.information(self, "提示", "該網址已在批次列表中")
             return
             
         # 檢查是否為播放清單 (list=)
         if "list=" in url:
             self.log_message(f"正在解析播放清單: {url} ...")
-            # 在背景執行緒中解析播放清單，避免卡住 UI
-            # 這裡簡單使用 processEvents 更新 UI，實際生產應使用 QThread
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 from utils import get_playlist_urls
                 urls = get_playlist_urls(url)
                 if urls:
                     count = 0
-                    existing_items = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
                     for video_url in urls:
-                        if video_url not in existing_items:
-                            self.batch_list.addItem(video_url)
+                        if video_url not in existing_urls:
+                            self._add_youtube_item(video_url, title="載入中...", status="pending")
                             count += 1
-                    self.log_message(f"已從播放清單加入 {count} 個影片")
+                    self.log_message(f"已從播放清單加入 {count} 個影片，正在載入標題...")
                     self.youtube_input.clear()
+                    # 異步載入所有標題
+                    self.refresh_youtube_titles()
                 else:
                     self.log_message("無法從播放清單獲取影片，或清單為空")
             except Exception as e:
@@ -770,12 +887,188 @@ class MainWindow(QMainWindow):
             finally:
                 QApplication.restoreOverrideCursor()
         else:
-             # 單個影片
-             items = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
-             if url not in items:
-                 self.batch_list.addItem(url)
-                 self.youtube_input.clear()
-                 self.log_message(f"已加入: {url}")
+            # 單個影片
+            self._add_youtube_item(url, title="載入中...", status="pending")
+            self.youtube_input.clear()
+            self.log_message(f"已加入: {url}")
+            # 異步載入標題
+            self._load_video_title(url)
+    
+    def _add_youtube_item(self, url: str, title: str = "載入中...", status: str = "pending"):
+        """添加 YouTube 項目到批次列表"""
+        # 添加到數據列表
+        item_data = {'url': url, 'title': title, 'status': status}
+        self.youtube_batch_data.append(item_data)
+        
+        # 添加到表格
+        row = self.youtube_batch_table.rowCount()
+        self.youtube_batch_table.insertRow(row)
+        
+        # 標題列
+        title_item = QTableWidgetItem(title)
+        title_item.setData(Qt.UserRole, url)  # 儲存 URL 以便後續使用
+        self.youtube_batch_table.setItem(row, 0, title_item)
+        
+        # 網址列（顯示縮短版本）
+        url_display = url[:60] + "..." if len(url) > 60 else url
+        url_item = QTableWidgetItem(url_display)
+        url_item.setData(Qt.UserRole, url)  # 儲存完整 URL
+        url_item.setToolTip(url)  # 滑鼠懸停顯示完整 URL
+        self.youtube_batch_table.setItem(row, 1, url_item)
+        
+        # 操作列（刪除按鈕）
+        remove_btn = QPushButton("刪除")
+        remove_btn.clicked.connect(lambda checked, r=row: self._remove_youtube_row(r))
+        self.youtube_batch_table.setCellWidget(row, 2, remove_btn)
+        
+        # 更新計數
+        self._update_youtube_count()
+    
+    def _remove_youtube_row(self, row: int):
+        """移除指定行的 YouTube 項目"""
+        if row < 0 or row >= len(self.youtube_batch_data):
+            return
+        
+        url = self.youtube_batch_data[row]['url']
+        self.youtube_batch_table.removeRow(row)
+        self.youtube_batch_data.pop(row)
+        self._update_youtube_count()
+        self.log_message(f"已移除: {url}")
+    
+    def _update_youtube_count(self):
+        """更新 YouTube 批次列表計數"""
+        count = len(self.youtube_batch_data)
+        self.youtube_count_label.setText(f"共 {count} 個影片")
+    
+    def _load_video_title(self, url: str):
+        """異步載入視頻標題"""
+        def load_title():
+            try:
+                video_info = self.video_handler.get_video_info(url, is_youtube=True)
+                if video_info and video_info.get('title'):
+                    title = video_info['title']
+                    # 更新對應行的標題
+                    for i, item in enumerate(self.youtube_batch_data):
+                        if item['url'] == url:
+                            self.youtube_batch_data[i]['title'] = title
+                            self.youtube_batch_data[i]['status'] = 'ready'
+                            # 更新表格顯示
+                            title_item = self.youtube_batch_table.item(i, 0)
+                            if title_item:
+                                title_item.setText(title)
+                            break
+            except Exception as e:
+                self.log_message(f"載入標題失敗 ({url}): {str(e)}")
+                # 如果失敗，使用 URL 作為標題
+                for i, item in enumerate(self.youtube_batch_data):
+                    if item['url'] == url:
+                        from logic.video_handler import extract_youtube_id
+                        v_id = extract_youtube_id(url)
+                        self.youtube_batch_data[i]['title'] = f"無法載入標題 ({v_id})"
+                        self.youtube_batch_data[i]['status'] = 'error'
+                        title_item = self.youtube_batch_table.item(i, 0)
+                        if title_item:
+                            title_item.setText(self.youtube_batch_data[i]['title'])
+                        break
+        
+        # 在背景執行（使用 QTimer 延遲執行，避免阻塞 UI）
+        QTimer.singleShot(100, load_title)
+    
+    def refresh_youtube_titles(self):
+        """重新載入所有 YouTube 視頻標題"""
+        self.log_message("正在重新載入所有視頻標題...")
+        for item in self.youtube_batch_data:
+            if item['status'] != 'ready':
+                self._load_video_title(item['url'])
+    
+    def filter_youtube_list(self, filter_text: str):
+        """篩選 YouTube 批次列表"""
+        filter_text = filter_text.lower()
+        for row in range(self.youtube_batch_table.rowCount()):
+            title_item = self.youtube_batch_table.item(row, 0)
+            url_item = self.youtube_batch_table.item(row, 1)
+            
+            if title_item and url_item:
+                title = title_item.text().lower()
+                url = url_item.data(Qt.UserRole) or ""
+                url_lower = url.lower()
+                
+                # 如果標題或網址包含篩選文字，顯示該行
+                if filter_text in title or filter_text in url_lower:
+                    self.youtube_batch_table.setRowHidden(row, False)
+                else:
+                    self.youtube_batch_table.setRowHidden(row, True)
+    
+    def remove_selected_youtube(self):
+        """移除選中的 YouTube 項目"""
+        selected_rows = set()
+        for item in self.youtube_batch_table.selectedItems():
+            selected_rows.add(item.row())
+        
+        if not selected_rows:
+            QMessageBox.information(self, "提示", "請先選擇要移除的項目")
+            return
+        
+        # 從後往前刪除，避免索引問題
+        for row in sorted(selected_rows, reverse=True):
+            self._remove_youtube_row(row)
+    
+    def clear_youtube_batch(self):
+        """清空 YouTube 批次列表"""
+        if len(self.youtube_batch_data) == 0:
+            return
+        
+        reply = QMessageBox.question(
+            self, "確認", 
+            f"確定要清空批次列表嗎？共 {len(self.youtube_batch_data)} 個項目",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            self.youtube_batch_table.setRowCount(0)
+            self.youtube_batch_data.clear()
+            self._update_youtube_count()
+            self.log_message("已清空 YouTube 批次列表")
+    
+    def paste_from_clipboard(self):
+        """從剪貼簿貼上並加入批次列表"""
+        clipboard_text = self.clipboard.text().strip()
+        if clipboard_text:
+            # 檢查是否為 YouTube URL
+            if validate_youtube_url(clipboard_text):
+                self.youtube_input.setText(clipboard_text)
+                self.add_youtube_to_batch()
+            else:
+                QMessageBox.warning(self, "提示", "剪貼簿中的內容不是有效的 YouTube 網址")
+        else:
+            QMessageBox.information(self, "提示", "剪貼簿為空")
+    
+    def toggle_clipboard_monitor(self, enabled: bool):
+        """開啟/關閉剪貼簿監視"""
+        if enabled:
+            self.clipboard_timer.start(1000)  # 每秒檢查一次
+            self.log_message("已啟用剪貼簿監視")
+        else:
+            self.clipboard_timer.stop()
+            self.log_message("已停用剪貼簿監視")
+    
+    def check_clipboard(self):
+        """檢查剪貼簿是否有新的 YouTube URL"""
+        clipboard_text = self.clipboard.text().strip()
+        
+        # 檢查是否為新的 YouTube URL
+        if (clipboard_text and 
+            clipboard_text != self.last_clipboard_text and
+            validate_youtube_url(clipboard_text)):
+            
+            # 檢查是否已在列表中
+            existing_urls = [item['url'] for item in self.youtube_batch_data]
+            if clipboard_text not in existing_urls:
+                self.log_message(f"從剪貼簿自動加入: {clipboard_text}")
+                self._add_youtube_item(clipboard_text, title="載入中...", status="pending")
+                self._load_video_title(clipboard_text)
+        
+        self.last_clipboard_text = clipboard_text
 
 
     def log_message(self, message):
@@ -801,10 +1094,32 @@ class MainWindow(QMainWindow):
         
         current_tab_index = self.input_tabs.currentIndex()
         if current_tab_index == 0:  # YouTube
-            # 優先檢查批次列表
-            if self.batch_list.count() > 0:
+            # 優先檢查 YouTube 批次列表（新表格）
+            if len(self.youtube_batch_data) > 0:
+                # 從表格數據中獲取所有 URL（只包含未隱藏的行）
+                valid_urls = []
+                for row in range(self.youtube_batch_table.rowCount()):
+                    if not self.youtube_batch_table.isRowHidden(row):
+                        if row < len(self.youtube_batch_data):
+                            url = self.youtube_batch_data[row]['url']
+                            if validate_youtube_url(url):
+                                valid_urls.append(url)
+                
+                if not valid_urls:
+                    QMessageBox.warning(self, "輸入錯誤", "批次列表中沒有有效的 YouTube 網址（可能被篩選隱藏）")
+                    return
+                
+                # 確保所有標題都已載入（如果還在載入中，觸發載入）
+                for url in valid_urls:
+                    for item in self.youtube_batch_data:
+                        if item['url'] == url and (item.get('title') == "載入中..." or not item.get('title')):
+                            # 觸發標題載入
+                            self._load_video_title(url)
+                
+                input_sources = valid_urls
+            # 後備：檢查舊的批次列表（本地檔案標籤頁的批次列表）
+            elif self.batch_list.count() > 0:
                 batch_urls = [self.batch_list.item(i).text() for i in range(self.batch_list.count())]
-                # 驗證所有 URL
                 valid_urls = []
                 for url in batch_urls:
                     if validate_youtube_url(url):
@@ -996,8 +1311,30 @@ class MainWindow(QMainWindow):
             
             # 決定檔名
             if "http" in source:
-                # 使用視頻標題生成檔名
-                filename = self.get_youtube_filename(source)
+                # 優先從批次列表中獲取已保存的標題，避免再次調用 API 導致錯配
+                video_title = None
+                for item in self.youtube_batch_data:
+                    if item['url'] == source:
+                        title = item.get('title', '')
+                        # 只使用已完全載入的標題（不是"載入中..."或"無法載入標題"）
+                        if title and title != "載入中..." and not title.startswith("無法載入標題"):
+                            video_title = title
+                            break
+                
+                if video_title:
+                    # 使用已保存的標題生成檔名（最可靠的方法）
+                    from datetime import datetime
+                    clean_title = sanitize_filename(video_title)
+                    date_str = datetime.now().strftime("%Y%m%d")
+                    filename = f"yt講義-{clean_title}_{date_str}"
+                    # 確保檔名不會太長
+                    if len(filename) > 200:
+                        filename = filename[:200]
+                else:
+                    # 如果批次列表中沒有有效的標題，使用 API（但這可能導致錯配）
+                    # 這種情況應該很少發生，因為標題應該在處理前就已經載入
+                    self.log_message(f"警告: 無法從批次列表獲取標題 ({source[:50]}...)，將調用 API 獲取（可能導致錯配）")
+                    filename = self.get_youtube_filename(source)
             else:
                 filename = sanitize_filename(Path(source).stem)
             
